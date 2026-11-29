@@ -6,7 +6,7 @@ Read [GOALS.md](GOALS.md) for priorities and [HARDWARE.md](HARDWARE.md) for meas
 
 ## Build flags & build-retention policy
 
-Use the local TheRock ROCm environment with exact comparison flags (`max-ilp` and `-O3` are worth 2-3% on 27B; `GGML_HIP_MAX_ILP=ON` by default applies `max-ilp` to all HIP files except `mmvq.cu`, where it costs ~8% on unrepacked Inkling, so do not pass it in `CMAKE_HIP_FLAGS`):
+Use the local TheRock ROCm environment with exact comparison flags (`max-ilp` and `-O3` are worth 2-3% on 27B; `GGML_HIP_MAX_ILP=ON` by default applies `max-ilp` to all HIP files except `mmvq.cu`, where it costs ~8% on unrepacked Inkling, so do not pass it globally in `CMAKE_HIP_FLAGS` -- scheduler flags and per-TU splits remain open to re-evaluation as kernels or TheRock Clang evolve):
 
 ```bash
 # Optional: source your ROCm / TheRock environment if not on PATH
@@ -44,14 +44,14 @@ cmake --build "$CAND" --target llama-cli llama-completion llama-server llama-ben
 | MoE id counting sort (unsloth #264) | Device counting sort for `n_tokens >= 512`, skips out-of-slice TP expert ids, emits `expert_bounds` | `ggml/src/ggml-cuda/mmid.cu` | `GGML_CUDA_MOE_COUNTING_SORT=0` |
 | Speculative replay, rollback & TP splits | MTP prompt replay + KV-only prefill, DFlash persistent taps + single-GPU drafter, plane-indexed multi-slot recurrent rollback, tied output head split, shared-expert split, host n-gram/PLE placement, deterministic wide-row `top-k.cu` | `common/speculative.cpp`, `src/llama-context.cpp`, `llama-graph.cpp`, `llama-memory-recurrent.cpp`, `ggml/src/ggml-cuda/top-k.cu` | default on |
 
-Lineage: built on [mixa3607/mx-llama.cpp](https://github.com/mixa3607/mx-llama.cpp), [iacopPBK/llama.cpp-gfx906](https://github.com/iacopPBK/llama.cpp-gfx906), and Stastez's host-staged ROCm AllReduce (PR #27825). Removed permanently in the 2026-10-29 rebuild and 2026-11-21 cleanup (do **not** restore during merges): multi-stage pipeline TP (`-tps`), fork-only DeepSeek V4/V4.1 / MiniMax-M2 / MiMo-2 code, peer-write AllReduce (`tp-allreduce.cu` / `GGML_CUDA_PEER_AR`), and ~30 sweep-only env knobs (`GGML_RP_*`, `GGML_CUDA_TP_OVERLAP`, `LLAMA_DFLASH_*`, etc.).
+Lineage: built on [mixa3607/mx-llama.cpp](https://github.com/mixa3607/mx-llama.cpp), [iacopPBK/llama.cpp-gfx906](https://github.com/iacopPBK/llama.cpp-gfx906), and Stastez's host-staged ROCm AllReduce (PR #27825). Legacy implementations deleted in the 2026-10-29 rebuild and 2026-11-21 cleanup (do not accidentally re-import during git merges): multi-stage pipeline TP (`-tps`), fork-only DeepSeek V4/V4.1 / MiniMax-M2 / MiMo-2 code, peer-write AllReduce (`tp-allreduce.cu` / `GGML_CUDA_PEER_AR`), and ~30 sweep-only env knobs (`GGML_RP_*`, `GGML_CUDA_TP_OVERLAP`, `LLAMA_DFLASH_*`, etc.). Novel asymmetric placement, pipelining, or single-trip host-polled AR designs remain open if backed by roofline math.
 
 ## Repacked-weight layout & quant coverage
 
 Supported formats (10 total, checked by `ggml_cuda_repack_tensor_supported` for whole non-view 2D/3D weights on gfx906):
 - `ne0 % 32 == 0`: **`Q8_0`**, **`MXFP4`**, **`IQ4_NL`**, **`Q5_1`**, **`Q5_0`**, plus **`NVFP4`** (3D MoE experts only; dense NVFP4 stays generic).
 - `ne0 % 256 == 0`: **`Q4_K`**, **`Q5_K`**, **`Q6_K`**, **`IQ4_XS`** (converted at upload to `IQ4_NL` store layout via `ggml_cuda_repack_store_type`).
-- Never repacked: `IQ1_*`, `IQ2_*`, `IQ3_*`, `Q4_0`, `Q4_1`.
+- Currently not repacked: `IQ1_*`, `IQ2_*`, `IQ3_*`, `Q4_0`, `Q4_1` (open to novel layouts or canonical narrow verify kernels if roofline math and KLD justify the complexity).
 
 | Feature / Path | 27B Q8_0 | Flash Next UD-IQ3_XXS / Q3_K_XL / IQ4_XS | Inkling 2 Mini (NVFP4 / IQ4_NL / Q8_0) | Gemma 4 31B (Q8_0 / K-quants) |
 | --- | --- | --- | --- | --- |
@@ -137,7 +137,7 @@ Every one of these merged or compiled cleanly on past upstream catch-ups but sil
    - Diff graph builders and kernel geometry (`blocks`, `threads`, `launch_bounds`, `LDS`, fusion conditions) and predict any cost change from [HARDWARE.md](HARDWARE.md).
    - Confirm `ggml/src/ggml-cuda/allreduce.cu` compiles the host-staged path for HIP by default with no env switch (`AGENTS.md` check; excluding HIP cost -21% PP / -38% TG on 2026-09-29).
 2. **Build once**: Configure and build `$CAND` using the exact build flags at top of this doc. Record `git diff --binary HEAD > "$OUT/candidate-changes.patch"`, `CMakeCache.txt`, `sha256sum`, and `ldd` outputs. Unset `GGML_CUDA_PEER_AR` and `GGML_CUDA_TP_OVERLAP`.
-3. **One end-to-end comparison** (start below 60 C, `--offline`, identical cached files):
+3. **One lean end-to-end comparison** (optimize GPU power & wall-clock time: start below 60 C, `--offline`, identical cached files, `-r 1` single pass on affected model(s) only; escalate to alternated ABBA **only** if a delta is within ~0.5-3% noise and decision-critical):
    ```bash
    for label in baseline candidate; do
      if [ "$label" = baseline ]; then BUILD="$BASE"; else BUILD="$CAND"; fi
@@ -172,7 +172,7 @@ Minimal complete reference commit: `85bb8a0f7` (`GGML_OP_SCONV_RES`).
 8. `src/models/<model>.cpp`: wire up behind a one-time-read env kill switch so the old graph remains the A/B and KLD reference.
 
 **gfx906 kernel design rules**:
-- **Cut along weight matmuls**: never put a weight matmul inside a one-block fused kernel (one-block loop controller dropped Inkling TG 40.5 -> 11.7 t/s).
+- **Never stream large weights through one block**: one block gets only ~1/30 of GPU bandwidth (the one-block loop controller dropped Inkling TG 40.5 -> 11.7 t/s). Multi-block weight-projection fusions (e.g. vertical projection packing, fused GEMM epilogues) remain fair game.
 - **Respect the one-block rule** ([HARDWARE.md](HARDWARE.md#the-one-block-rule)): use 1024 threads + warp reductions + single-pass sums for rows up to ~5,000 floats; use the two-launch form (~5.4 us flat) above ~5,000 floats.
 - **Zero-copy contiguous outputs**: lay out multi-consumer outputs so each consumer takes a contiguous view without `ggml_cont` copies.
 - **No dense bias/mask operands when small**: without matrix units, compute small relative biases or masks inline inside the attention tile kernel.

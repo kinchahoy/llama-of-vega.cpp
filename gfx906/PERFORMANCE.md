@@ -52,21 +52,21 @@ Compact version of the four-stage model-first workflow (order of work follows [G
 
 1. **Learn the hardware once**: synthetic microbenchmarks in `gfx906/bench/` populate [HARDWARE.md](HARDWARE.md). Never spend an end-to-end run answering a question a microbench answers in seconds.
 2. **Predict from traces on disk**: run `python3 gfx906/scripts/kernel_budget.py TRACE_DIR` on saved `rocprofv3` SQLite traces. Read geometry (`blocks`, `VGPR`, `LDS`, `scratch`, per-GPU skew) before naming a mechanism.
-3. **Design on paper in batches**: compute predicted ms/tok from [HARDWARE.md](HARDWARE.md). Skip changes predicting **<1%**. Tune kernel parameters in standalone sandboxes, not full model builds.
-4. **One confirmation per batch** (<=1 build, <=10-15 GPU-min): `test-backend-ops` (plus `--device none` CPU check for new ops), one short trace comparing measured vs predicted (>20% mismatch updates [HARDWARE.md](HARDWARE.md)), and one cool-start alternated ABBA run per affected model.
+3. **Design on paper in batches**: estimate ms/tok from [HARDWARE.md](HARDWARE.md). Avoid spending a full build+bench cycle on a single isolated `<1%` micro-tweak; batch low-risk surgical wins together or focus on wins that compound at long context / multi-slot. Tune kernel parameters in standalone sandboxes rather than full model builds when practical.
+4. **One lean confirmation per batch** (<=1 build, optimize GPU power & wall-clock time): run targeted unit tests (`test-backend-ops -b ROCm0 -o <OP>` for touched ops, plus `--device none` CPU check for new ops), then a single cool-start `-r 1` A/B on the affected model(s). Use judgement on whether to escalate to alternated ABBA or a short trace (e.g. only when a small ~0.5-3% delta is decision-critical, or >20% prediction mismatch updates [HARDWARE.md](HARDWARE.md); see [README.md](README.md#validation--gpu-efficiency)).
 
-**Pre-registration template (5 lines before any experiment)**:
+**Pre-registration template (optional, recommended for non-obvious kernel bets)**:
 1. *Mechanism*: what changes and why it is cheaper.
 2. *Predicted gain*: ms/tok (or % PP) from [HARDWARE.md](HARDWARE.md) arithmetic.
 3. *Cheap falsifier*: microbench, trace column, or unit test (not end-to-end).
 4. *Best-case bound*: upper bound for any implementation.
 5. *Card update trigger*: what result would revise [HARDWARE.md](HARDWARE.md).
 
-**Evidence grades & status words**: **A** alternated/repeated A/B on real model; **B** single measurement, microbench, or trace; **C** estimate/derivation; **D** assertion. Never write "proven", "always", or "cannot" below grade A. Status words: `Worked`, `Did not work` (specific impl only; name untested angle), `Not actually tested`, `Hypothesis`, `Retired`.
+**Evidence grades & status words**: **A** alternated/repeated A/B on real model; **B** single measurement, microbench, or trace; **C** estimate/derivation; **D** assertion. Keep grades honest (distinguish estimates and single runs from alternated A/B). Status words: `Worked`, `Did not work` (specific impl only; name untested angle), `Not actually tested`, `Hypothesis`, `Corrected`.
 
 **Testing & quality rules**:
-- Always confirm the change actually fired (trace kernel counts or debug counter).
-- **Thermal rule**: GPUs throttle 15-30% hot (98-104 C). Start every A/B run **below 60 C** and alternate **A B B A**. Keep 50/50 `-ts` for A/B comparisons.
+- Confirm the change actually fired (trace kernel counts, debug counter, or clear measurable delta).
+- **Thermal & GPU-efficiency rule**: GPUs throttle 15-30% hot (98-104 C). Start every A/B run **below 60 C** (use 50/50 `-ts` as a control when isolating kernel changes). Default to a single cool-start `-r 1` A/B on affected models only; run **alternated A B B A only when needed** (ambiguous ~0.5-3% delta that changes the keep/drop decision).
 - **Speculative**: use [scripts/spec_accept.sh](scripts/spec_accept.sh) (5-prompt `llama-server`) and compare **ms/verify step**, never single-prompt `llama-cli` TG (a 1-ULP rounding change flips greedy text and acceptance by 10-18%).
 - **Multi-user**: use [scripts/bench_multiuser.sh](scripts/bench_multiuser.sh) (`4x16K` unified KV + 4-way TG).
 - **Quality**: greedy text equality is only a smoke test. Run `llama-perplexity --kl-divergence` (use `-b 8 -ub 8` for small-batch/decode changes; mandatory for attention changes). Flash Next (~4.5e-3) and Inkling (~4.9e-3) have a MoE routing near-tie KLD floor, so always pair KLD with CPU-ref `test-backend-ops`.
@@ -159,9 +159,11 @@ A lost implementation does not close a route. Historical measurements stay in [B
 | L-MGC | Content-keyed meta draft graph | CLOSED BY BOUND | 0.7 ms / 80 ms (0.9%) | Broke acceptance (2.95 -> 1.1); superseded by N1 single-device replay |
 | 27B-ARN | Micro-rewrite `add_rms_norm_mul` | SUPERSEDED BY WIN | 0.94 ms (3.5%) | 3 micro-variants neutral/slower; 2-launch split (`R-IN10`, `ae32e5e58`) won (+1.6% 27B TG) |
 
-## Retired claims (do not revive)
+## Corrected measurements & prior failure notes
 
-| Retired claim | Current reality |
+These record measurement errors and specific dead-ends so future sessions do not repeat the same mistakes. Re-opening an underlying problem is still fair game with a genuinely new mechanism or after a ROCm/compiler change (distinguish a proven physical bound from a failed naive implementation):
+
+| Prior claim / pitfall | Current reality |
 | --- | --- |
 | Per-token host gap limits 27B & Inkling ("4.3 ms host gap") | 27B is 96-99% busy and Inkling 98% busy in steady state; old gaps were profiler cost. (**Exception**: Flash Next *does* have a real 3.04 ms pre-graph host token-start gap -> `TB5`.) |
 | Every removed launch saves 4-5 us (or 2.2 us in HIP graphs) | 4.2 us is the `rocprofv3` floor; 2.0-2.6 us is bare eager launch. Captured HIP graphs cost **1.22 us/node** (pure floor) to **1.5-1.9 us** saved in ABBA. |

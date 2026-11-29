@@ -27,7 +27,7 @@ Grades: **A** alternated A/B on a real model, **B** single measurement or microb
 | Wave dispatch rate / round boundary | ~30 waves/us (~33 ns/wave); round boundary ~2 us | MI60 | B | 2026-11-22 | [bench/q1_occupancy.cpp](bench/q1_occupancy.cpp) | Tiny-block high-grid dispatch penalty |
 | Host-staged DMA duplex (`hipMemcpyAsync` + sync) | 17 us + P / 3.46 GB/s (>=160 KB); flat 25-41 us (<=40 KB; 20 KB fastest at 24.8 us) | both | B | 2026-11-22 | [bench/q3_exchange.cpp](bench/q3_exchange.cpp) | Prefill DMA AllReduce floor (NOT kernel-polled decode AR) |
 | Idle stream sync vs kernel + sync | `hipStreamSynchronize` idle: 0.17 us; trivial kernel + sync: 9.7 us (MI60), 11.7 us (MI50) | both | B | 2026-11-22 | [bench/q3_exchange.cpp](bench/q3_exchange.cpp) | Host sync round-trip cost |
-| Thermal drift | 15-30% slowdown when hot (98-104 C -> 938 MHz); start A/B below 60 C, alternate A B B A | both | B | 2026-11-21 | Thermal logs & 4x16K false regression | Mandatory validity rule for all A/B runs |
+| Thermal drift | 15-30% slowdown when hot (98-104 C -> 938 MHz); start A/B below 60 C (use ABBA only for ambiguous ~0.5-3% deltas) | both | B | 2026-11-21 | Thermal logs & 4x16K false regression | Validity check for A/B runs |
 | Run-to-run TG noise | 27B: +-0.3 t/s (0.8%) cool; Flash Next: +-1 t/s (2%, PP +-18 t/s); Inkling: KLD shifts 0.0049 on ubatch change alone | both | B | 2026-10..11 | Alternated sweeps | Minimum detectable A/B signal |
 
 ## Skeptical corrections (2026-11-22)
@@ -144,20 +144,22 @@ Source: [bench/q3_exchange.cpp](bench/q3_exchange.cpp). Pinned `hipHostMalloc` s
 - **Memory & peer API**: pinned memory is 2x faster than pageable. `hipDeviceCanAccessPeer == 0` in both directions, yet `hipMemcpyPeer*` succeeds by host-staging internally at the same one-way speed (no advantage over manual duplex staging).
 - **Scope**: bounds DMA-staged prefill exchanges; decode uses GPU-kernel-polled mapped host memory (see [Skeptical corrections](#skeptical-corrections-2026-11-22)).
 
-## Rules derived from the card
+## Empirical rules derived from the card
+
+Treat these as **measured empirical priors** to guide design quickly, not immutable laws: if a novel kernel (e.g. via L2 persistence, LDS reuse, or a newer TheRock compiler) beats a prior below, trust the measurement and update this card.
 
 ### The one-block rule
 
 One thread block accesses ~1/30 of the GPU (~26-30 GB/s). A row-reduction kernel running as one block costs `~2.9 us + 0.46 us / 1,000 floats`:
 - Under ~5,000 floats per block: one block of **1024 threads** is fine (256 threads costs ~2x more).
 - Above ~5,000 floats per block: split into two launches (partial sums across many blocks, then final pass across many blocks reading partials) = **~5.4 us flat** up to 36,864 floats.
-- Never stream weights through one block (the one-block Inkling loop controller streamed 2.4 MB / 600K floats -> ~630 us).
+- Never stream large weights through one block (the one-block Inkling loop controller streamed 2.4 MB / 600K floats -> ~630 us). Multi-block weight fusions remain fair game.
 - Count dependent reduce-then-use phases (~1.6 us), not barriers (~0.08 us).
-- Always read launch geometry (`blocks`, `VGPR`, `LDS`, `scratch`) from the trace before naming a mechanism.
+- Read launch geometry (`blocks`, `VGPR`, `LDS`, `scratch`) from traces before naming a mechanism.
 
 ### Value of a removed launch
 
-In a captured HIP graph, removing one launch per token saves **1.22 us** (pure graph-node floor) up to **1.5-1.9 us** (including trivial kernel work, ABBA). Check both bounds before building small fusions; skip anything predicting <1% total speedup.
+In a captured HIP graph, removing one launch per token saves **1.22 us** (pure graph-node floor) up to **1.5-1.9 us** (including trivial kernel work, ABBA). Check both bounds before building small fusions; avoid spending a full build+bench cycle on a single isolated `<1%` tweak (batch small wins when low-risk).
 
 ## Checks against real kernels
 

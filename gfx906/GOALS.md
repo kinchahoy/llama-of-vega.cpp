@@ -22,7 +22,7 @@ Deliver fast, high-fidelity local inference on dual legacy AMD **gfx906** GPUs (
 2. **Qwen 4-relevant wins** (architectures and formats shared with upcoming Qwen 4 dense/MoE models).
 3. **Model-specific wins** on current target models -- accept targeted model-specific kernels when they yield real, durable speedups.
 4. **Architectural placement and sizing** (e.g. GPU-level placement of KV cache vs. draft/MTP head given MI60 vs. MI50 asymmetry, or arch-driven ubatch sizing). This is a first-class architectural lever, not knob tuning.
-5. **Parameter tuning (last stage)**: low-leverage parameter sweeps (e.g. draft depth, thread counts, `-ts` micro-tweaks) come last, after higher-leverage kernel and architectural work. Diagnostic env checks (like `HIP_FORCE_DEV_KERNARG=1`) and curve measurements needed to design kernels (like 1-16 column verify timing) are **measurements**, not parameter tuning.
+5. **Parameter tuning (avoid blind sweeps)**: avoid low-leverage grid sweeps (e.g. draft depth, thread counts, `-ts` micro-tweaks) ahead of higher-leverage kernel and architectural work. Cheap, hypothesis-driven config checks (like `HIP_FORCE_DEV_KERNARG=1`, ubatch VRAM sizing, or 1-16 column verify curves) are fine when high-leverage.
 
 ## 4. Custom Code vs. Performance (Secondary Goal)
 
@@ -38,7 +38,7 @@ Deliver fast, high-fidelity local inference on dual legacy AMD **gfx906** GPUs (
 ## 6. Hardware Scope & Scientific Method
 
 - **Software-only scope**: Assume fixed PCIe topology (no direct P2P, mixed CPU/chipset lanes); do not plan around physical hardware changes.
-- **Lean GPU validation**: Batch GPU validation into concise windows (<=15-30 min) and exhaust offline analysis (saved traces, hardware-card math, upstream/external audits) before running GPU benchmarks.
+- **GPU power & wall-clock efficiency**: Minimize GPU watt-hours and wall-clock time. Exhaust offline analysis (saved traces, hardware-card math, static diff) before running GPUs, use the lightest check that answers the question, and run heavy repeated runs (alternated ABBA, multi-user/speculative sweeps) only when genuinely needed. See [README.md](README.md#validation--gpu-efficiency) for suggested validation tiers (open to judgement).
 - **Update the model, don't just log failures**: Every failed kernel or surprise measurement must update our quantitative GPU model ([HARDWARE.md](HARDWARE.md)) -- bandwidth, occupancy, graph-node vs launch overhead, MI60 vs MI50 asymmetry (HBM streaming is ~equal at ~891-904 GB/s, while MI50 is ~21% slower in PP GEMM and ~20-40% slower in small kernels), and host/PCIe behavior. Do not discard a good route just because one naive implementation lost.
 
 ## 7. Evaluating Tradeoffs and Deviations

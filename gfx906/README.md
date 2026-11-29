@@ -4,7 +4,7 @@
 
 ## Build
 
-Always use the TheRock ROCm environment and `max-ilp` + `-O3` flags (missing them loses 2-3% on 27B). Never rename a build directory (`RUNPATH` is absolute); point `build-current` / `build-previous` symlinks instead.
+Use the local TheRock ROCm environment with `GGML_HIP_MAX_ILP=ON` (default; applies `max-ilp` per file except `mmvq.cu`, where it slows unrepacked Inkling -- do not pass it globally in `CMAKE_HIP_FLAGS`; scheduler flags remain open to re-evaluation as kernels or TheRock Clang evolve). Never rename a build directory (`RUNPATH` is absolute); point `build-current` / `build-previous` symlinks instead.
 
 ```bash
 # Optional: source your ROCm / TheRock environment if not on PATH
@@ -15,7 +15,6 @@ cmake -S . -B build-new \
   -DLLAMA_OPENSSL=ON -DLLAMA_BUILD_GFX906_TESTS=ON \
   -DAMDGPU_TARGETS=gfx906 -DCMAKE_BUILD_TYPE=Release \
   -DHIP_COMPILER=clang -DCMAKE_PREFIX_PATH="$(rocm-sdk path --cmake)" \
-  -DCMAKE_HIP_FLAGS="-mllvm -amdgpu-sched-strategy=max-ilp" \
   -DCMAKE_CXX_FLAGS="-O3 -Wno-unused-command-line-argument"
 cmake --build build-new --target llama-cli llama-completion llama-server llama-bench llama-batched-bench gfx906-test-tp gfx906-test-flashnext-moe -j 8
 ```
@@ -36,6 +35,15 @@ gfx906/server/serve.sh
 ```
 
 Keep HIP graphs on and RCCL off on boards without direct P2P (default host-staged AllReduce runs with no env switch).
+
+## Validation & GPU efficiency
+
+Optimize for **GPU power cost and wall-clock time** -- stop at the lightest check that answers the question. The tiers below are a **suggested starting guide, open to model judgement** (adjust, combine, or skip tiers based on change risk, expected delta, and what was touched):
+
+1. **Tier 0 (0 GPU-s)**: Static diff, VGPR/occupancy math from [HARDWARE.md](HARDWARE.md), `kernel_budget.py` on saved traces.
+2. **Tier 1 (~5-20 GPU-s)**: Targeted unit checks for touched ops (`test-backend-ops -b ROCm0 -o <OP>`), `gfx906-test-tp`, `gfx906-test-flashnext-moe`, or a standalone microbench in `gfx906/bench/`.
+3. **Tier 2 (~1-3 GPU-min)**: Single cool-start (`<60 C`) `-r 1` A/B on affected model(s) only; 1-chunk KLD when attention, routing, quants, or math changed. If the win or regression is already clear (e.g. >3%), stop here.
+4. **Tier 3 (only when needed)**: Alternated **ABBA** (affected model only) or multi-user / speculative sweeps when a Tier 2 delta is small/ambiguous (e.g. ~0.5-3%) and resolving it actually changes the keep/drop decision.
 
 ## Directory map
 
