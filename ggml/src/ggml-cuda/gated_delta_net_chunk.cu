@@ -25,7 +25,7 @@ static __device__ __forceinline__ float gdn_dpp_xfer_xor4(const float x) {
                  "s_nop 1\n"
                  "v_mov_b32_dpp %0, %1 row_shl:4 row_mask:0xf bank_mask:0x5\n"
                  "v_mov_b32_dpp %0, %1 row_shr:4 row_mask:0xf bank_mask:0xa\n"
-                 : "=v"(d) : "v"(__float_as_int(x)) : "memory");
+                 : "=&v"(d) : "v"(__float_as_int(x)) : "memory");
     return __int_as_float(d);
 }
 
@@ -33,7 +33,7 @@ static __device__ __forceinline__ float gdn_dpp_xfer_xor16(const float x) {
     int d;
     asm volatile("ds_swizzle_b32 %0, %1 offset:swizzle(SWAP,16)\n"
                  "s_waitcnt lgkmcnt(0)\n"
-                 : "=v"(d) : "v"(__float_as_int(x)) : "memory");
+                 : "=&v"(d) : "v"(__float_as_int(x)) : "memory");
     return __int_as_float(d);
 }
 

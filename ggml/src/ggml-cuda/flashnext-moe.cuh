@@ -49,10 +49,15 @@ struct flashnext_iq2_s {
 #pragma unroll
         for (int l = 0; l < 8; l += 2) {
             const auto * grid = reinterpret_cast<const int *>(iq2s_grid + (qs[l/2] | ((qh << (8-l)) & 0x300)));
+#if defined(GGML_USE_HIP) && defined(__gfx906__)
+            values[l]   = iq_apply_signs(grid[0], sign_mask4(signs[l/2]));
+            values[l+1] = iq_apply_signs(grid[1], sign_mask4(signs[l/2] >> 4));
+#else
             const int s0 = __vcmpne4(((signs[l/2] & 0x03) << 7) | ((signs[l/2] & 0x0c) << 21), 0);
             const int s1 = __vcmpne4(((signs[l/2] & 0x30) << 3) | ((signs[l/2] & 0xc0) << 17), 0);
-            values[l] = __vsub4(grid[0] ^ s0, s0);
+            values[l]   = __vsub4(grid[0] ^ s0, s0);
             values[l+1] = __vsub4(grid[1] ^ s1, s1);
+#endif
         }
     }
 

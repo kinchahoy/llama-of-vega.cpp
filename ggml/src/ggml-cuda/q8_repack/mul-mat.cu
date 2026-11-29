@@ -104,13 +104,16 @@ void ggml_cuda_mul_mat_repacked(ggml_backend_cuda_context & ctx,
             }
         }
         const uint32_t dst_s1 = dst->nb[1] / sizeof(float);
+        const int64_t  r2     = ne12 / src0->ne[2];
+        const size_t   w_s2   = src0->ne[2] > 1 ? repack_gcn_nbytes(wtype, ne00, ne01) : 0;
         for (int64_t i3 = 0; i3 < ne13; i3++) {
         for (int64_t i2 = 0; i2 < ne12; i2++) {
+            const uint8_t * w_i2 = w + (size_t) (i2 / r2) * w_s2;
             const block_q8_1 * xq = src1_q8_1_d
                               + (i3 * ne12 + i2) * ne11 * x_stride;
             float * dst_d = (float *)((char *) dst->data + i3 * dst->nb[3] + i2 * dst->nb[2]);
             if (ne11 == 1) {
-                ggml_cuda_mul_mat_repacked_slice(ctx, src0, w, xq, dst_d,
+                ggml_cuda_mul_mat_repacked_slice(ctx, src0, w_i2, xq, dst_d,
                     ne00, ne01, ne11, stream);
             } else {
                 const int64_t n_chunks = (ne11 + MMQ_RP_Q8_MMV_MAX_TOKENS - 1) / MMQ_RP_Q8_MMV_MAX_TOKENS;
@@ -122,39 +125,39 @@ void ggml_cuda_mul_mat_repacked(ggml_backend_cuda_context & ctx,
                 switch (wtype) {
                     case GGML_TYPE_Q8_0:
                         if (planar) {
-                            ggml_cuda_mul_mat_repacked_nc_t<GGML_TYPE_Q8_0, true>(w, xq_c, dst_c,
+                            ggml_cuda_mul_mat_repacked_nc_t<GGML_TYPE_Q8_0, true>(w_i2, xq_c, dst_c,
                                 ne00, ne01, nc, (uint32_t) x_stride, dst_s1, stream);
                         } else {
-                            ggml_cuda_mul_mat_repacked_nc_t<GGML_TYPE_Q8_0>(w, xq_c, dst_c,
+                            ggml_cuda_mul_mat_repacked_nc_t<GGML_TYPE_Q8_0>(w_i2, xq_c, dst_c,
                                 ne00, ne01, nc, (uint32_t) x_stride, dst_s1, stream);
                         }
                         break;
                     case GGML_TYPE_MXFP4:
-                        ggml_cuda_mul_mat_repacked_nc_t<GGML_TYPE_MXFP4>(w, xq_c, dst_c,
+                        ggml_cuda_mul_mat_repacked_nc_t<GGML_TYPE_MXFP4>(w_i2, xq_c, dst_c,
                             ne00, ne01, nc, (uint32_t) x_stride, dst_s1, stream);
                         break;
                     case GGML_TYPE_IQ4_NL:
-                        ggml_cuda_mul_mat_repacked_nc_t<GGML_TYPE_IQ4_NL>(w, xq_c, dst_c,
+                        ggml_cuda_mul_mat_repacked_nc_t<GGML_TYPE_IQ4_NL>(w_i2, xq_c, dst_c,
                             ne00, ne01, nc, (uint32_t) x_stride, dst_s1, stream);
                         break;
                     case GGML_TYPE_Q5_1:
-                        ggml_cuda_mul_mat_repacked_nc_t<GGML_TYPE_Q5_1>(w, xq_c, dst_c,
+                        ggml_cuda_mul_mat_repacked_nc_t<GGML_TYPE_Q5_1>(w_i2, xq_c, dst_c,
                             ne00, ne01, nc, (uint32_t) x_stride, dst_s1, stream);
                         break;
                     case GGML_TYPE_Q5_0:
-                        ggml_cuda_mul_mat_repacked_nc_t<GGML_TYPE_Q5_0>(w, xq_c, dst_c,
+                        ggml_cuda_mul_mat_repacked_nc_t<GGML_TYPE_Q5_0>(w_i2, xq_c, dst_c,
                             ne00, ne01, nc, (uint32_t) x_stride, dst_s1, stream);
                         break;
                     case GGML_TYPE_Q5_K:
-                        ggml_cuda_mul_mat_repacked_nc_t<GGML_TYPE_Q5_K>(w, xq_c, dst_c,
+                        ggml_cuda_mul_mat_repacked_nc_t<GGML_TYPE_Q5_K>(w_i2, xq_c, dst_c,
                             ne00, ne01, nc, (uint32_t) x_stride, dst_s1, stream);
                         break;
                     case GGML_TYPE_Q4_K:
-                        ggml_cuda_mul_mat_repacked_nc_t<GGML_TYPE_Q4_K>(w, xq_c, dst_c,
+                        ggml_cuda_mul_mat_repacked_nc_t<GGML_TYPE_Q4_K>(w_i2, xq_c, dst_c,
                             ne00, ne01, nc, (uint32_t) x_stride, dst_s1, stream);
                         break;
                     case GGML_TYPE_Q6_K:
-                        ggml_cuda_mul_mat_repacked_nc_t<GGML_TYPE_Q6_K>(w, xq_c, dst_c,
+                        ggml_cuda_mul_mat_repacked_nc_t<GGML_TYPE_Q6_K>(w_i2, xq_c, dst_c,
                             ne00, ne01, nc, (uint32_t) x_stride, dst_s1, stream);
                         break;
                     default: GGML_ABORT("unsupported repack type");
@@ -212,6 +215,8 @@ void ggml_cuda_mul_mat_repacked(ggml_backend_cuda_context & ctx,
     const int64_t s12 = src1->nb[2] / sizeof(float);
     const int64_t s13 = src1->nb[3] / sizeof(float);
     const uint32_t dst_s1 = dst->nb[1] / sizeof(float);
+    const int64_t  r2     = ne12 / src0->ne[2];
+    const size_t   w_s2   = src0->ne[2] > 1 ? repack_gcn_nbytes(wtype, ne00, ne01) : 0;
     for (int64_t col = 0; col < ne11; col += chunk_ne11) {
         const int64_t iter_ne11 = std::min(chunk_ne11, ne11 - col);
         quantize_mmq_q8_1_cuda((const float *) src1->data + col*s11, nullptr, src1_q8_1.get(),
@@ -219,12 +224,13 @@ void ggml_cuda_mul_mat_repacked(ggml_backend_cuda_context & ctx,
 
         for (int64_t i3 = 0; i3 < ne13; i3++) {
         for (int64_t i2 = 0; i2 < ne12; i2++) {
+            const uint8_t * w_i2 = w + (size_t) (i2 / r2) * w_s2;
             const block_q8_1_mmq_h * slice_base = src1_q8_1.get()
                                   + (i3 * ne12 + i2) * iter_ne11 * n_groups;
             const block_q8_1 * xq = reinterpret_cast<const block_q8_1 *>(slice_base);
             float * dst_d = (float *)((char *) dst->data + i3 * dst->nb[3] + i2 * dst->nb[2])
                            + col*dst_s1;
-            ggml_cuda_mul_mat_repacked_slice(ctx, src0, w, xq, dst_d,
+            ggml_cuda_mul_mat_repacked_slice(ctx, src0, w_i2, xq, dst_d,
                 ne00, ne01, iter_ne11, stream);
         }
         }
@@ -358,57 +364,60 @@ static void ggml_cuda_mul_mat_repacked_slice(ggml_backend_cuda_context & ctx,
                 rp_q8_0_mmv_launch<false>(w, xq, dst_d, ne00, ne01, nullptr, nullptr, nullptr, GGML_GLU_OP_REGLU, stream);
             } break;
             case GGML_TYPE_MXFP4: {
-                const dim3 grid((ne01 + 15) / 16, 1, 1);
-                mul_mat_vec_rp<GGML_TYPE_MXFP4, 16, 16, false><<<grid, 1024, 0, stream>>>(
+                const dim3 grid((ne01 + 7) / 8, 1, 1);
+                mul_mat_vec_rp<GGML_TYPE_MXFP4, 8, 8, false><<<grid, 512, 0, stream>>>(
                     w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01,
                     nullptr, 1, 0, 0, 0);
             } break;
             case GGML_TYPE_IQ4_NL: {
-                const dim3 grid((ne01 + 15) / 16, 1, 1);
-                mul_mat_vec_rp<GGML_TYPE_IQ4_NL, 16, 16, false><<<grid, 1024, 0, stream>>>(
+                const dim3 grid((ne01 + 7) / 8, 1, 1);
+                mul_mat_vec_rp<GGML_TYPE_IQ4_NL, 8, 8, false><<<grid, 512, 0, stream>>>(
                     w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01,
-                    nullptr, 0, 0, 0, 1, 0, 0, 0);
+                    nullptr, 1, 0, 0, 0);
             } break;
             case GGML_TYPE_Q5_1: {
-                const dim3 grid((ne01 + 15) / 16, 1, 1);
-                mul_mat_vec_rp<GGML_TYPE_Q5_1, 16, 16, false><<<grid, 1024, 0, stream>>>(
+                const dim3 grid((ne01 + 7) / 8, 1, 1);
+                mul_mat_vec_rp<GGML_TYPE_Q5_1, 8, 8, false><<<grid, 512, 0, stream>>>(
                     w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01,
-                    nullptr, 0, 0, 0, 1, 0, 0, 0);
+                    nullptr, 1, 0, 0, 0);
             } break;
             case GGML_TYPE_Q5_0: {
-                const dim3 grid((ne01 + 15) / 16, 1, 1);
-                mul_mat_vec_rp<GGML_TYPE_Q5_0, 16, 16, false><<<grid, 1024, 0, stream>>>(
+                const dim3 grid((ne01 + 7) / 8, 1, 1);
+                mul_mat_vec_rp<GGML_TYPE_Q5_0, 8, 8, false><<<grid, 512, 0, stream>>>(
                     w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01,
-                    nullptr, 0, 0, 0, 1, 0, 0, 0);
+                    nullptr, 1, 0, 0, 0);
             } break;
             case GGML_TYPE_Q5_K: {
-                const dim3 grid((ne01 + 15) / 16, 1, 1);
-                mul_mat_vec_rp<GGML_TYPE_Q5_K, 16, 16, false><<<grid, 1024, 0, stream>>>(
+                const dim3 grid((ne01 + 7) / 8, 1, 1);
+                mul_mat_vec_rp<GGML_TYPE_Q5_K, 8, 8, false><<<grid, 512, 0, stream>>>(
                     w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01,
-                    nullptr, 0, 0, 0, 1, 0, 0, 0);
+                    nullptr, 1, 0, 0, 0);
             } break;
             case GGML_TYPE_Q4_K: {
-                const dim3 grid((ne01 + 15) / 16, 1, 1);
-                mul_mat_vec_rp<GGML_TYPE_Q4_K, 16, 16, false><<<grid, 1024, 0, stream>>>(
+                const dim3 grid((ne01 + 7) / 8, 1, 1);
+                mul_mat_vec_rp<GGML_TYPE_Q4_K, 8, 8, false><<<grid, 512, 0, stream>>>(
                     w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01,
-                    nullptr, 0, 0, 0, 1, 0, 0, 0);
+                    nullptr, 1, 0, 0, 0);
             } break;
             case GGML_TYPE_Q6_K: {
-                const dim3 grid((ne01 + 15) / 16, 1, 1);
-                mul_mat_vec_rp<GGML_TYPE_Q6_K, 16, 16, false><<<grid, 1024, 0, stream>>>(
+                const dim3 grid((ne01 + 7) / 8, 1, 1);
+                mul_mat_vec_rp<GGML_TYPE_Q6_K, 8, 8, false><<<grid, 512, 0, stream>>>(
                     w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01,
-                    nullptr, 0, 0, 0, 1, 0, 0, 0);
+                    nullptr, 1, 0, 0, 0);
             } break;
             default: GGML_ABORT("unsupported repack type");
         }
         return;
     }
 
-    // Multi-token: 64-wide GEMM for large batches, 32-wide for small ones.
-    const int nrl  = MMQ_RP_Q8_NROW_LANES;
+    // Multi-token: 64-wide GEMM only when the grid saturates CUs; skinny shapes use 32-wide for 4x blocks & 3 b/CU.
+    const int nrl    = MMQ_RP_Q8_NROW_LANES;
     const int mmq_bm = MMQ_RP_Q8_BM;
-    if (ne11 >= 128) {
-        const int bn = 64 * MMQ_RP_Q8_TN;
+    const int bn64   = 64 * MMQ_RP_Q8_TN;
+    const int64_t g64 = ((ne01 + mmq_bm - 1) / mmq_bm) * ((ne11 + bn64 - 1) / bn64);
+    const int nsm    = ggml_cuda_info().devices[ctx.device].nsm;
+    if (ne11 >= 128 && g64 >= 2 * nsm) {
+        const int bn = bn64;
         const dim3 grid((ne01 + mmq_bm - 1) / mmq_bm,
                         (ne11 + bn - 1) / bn, 1);
         switch (wtype) {
@@ -561,8 +570,12 @@ void ggml_cuda_mul_mat_vec_repacked_fused(ggml_backend_cuda_context & ctx,
             s11, s12, s13, 1, ne12, ne13,
             (size_t) (ne13 * ne12 * x_stride), src1_q8_1_own, stream);
     }
+    const int64_t r2   = ne12 / src0->ne[2];
+    const size_t  w_s2 = src0->ne[2] > 1 ? repack_gcn_nbytes(wtype, ne00, ne01) : 0;
     for (int64_t i3 = 0; i3 < ne13; i3++) {
     for (int64_t i2 = 0; i2 < ne12; i2++) {
+        const uint8_t * w_i2      = w      + (size_t) (i2 / r2) * w_s2;
+        const uint8_t * w_gate_i2 = w_gate ? w_gate + (size_t) (i2 / r2) * w_s2 : nullptr;
         const block_q8_1 * xq = src1_q8_1_d
                           + (i3 * ne12 + i2) * x_stride;
         float * dst_d = (float *)((char *) dst->data + i3 * dst->nb[3] + i2 * dst->nb[2]);
@@ -570,14 +583,14 @@ void ggml_cuda_mul_mat_vec_repacked_fused(ggml_backend_cuda_context & ctx,
         const float * x_bias_s    = x_bias    ? x_bias    + (i3 * ne12 + i2) * ne01 : nullptr;
         const float * gate_bias_s = gate_bias ? gate_bias + (i3 * ne12 + i2) * ne01 : nullptr;
 
-        const dim3 grid((ne01 + 15) / 16, 1, 1);
         if (wtype == GGML_TYPE_MXFP4) {
-            mul_mat_vec_rp<GGML_TYPE_MXFP4, 16, 16, false, 64, true><<<grid, 1024, 0, stream>>>(
-                w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01,
+            const dim3 grid((ne01 + 7) / 8, 1, 1);
+            mul_mat_vec_rp<GGML_TYPE_MXFP4, 8, 8, false, 64, true><<<grid, 512, 0, stream>>>(
+                w_i2, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01,
                 nullptr, 1, 0, 0, 0,
-                w_gate, x_bias_s, gate_bias_s, glu_op);
+                w_gate_i2, x_bias_s, gate_bias_s, glu_op);
         } else {
-            rp_q8_0_mmv_launch<true>(w, xq, dst_d, ne00, ne01, w_gate, x_bias_s, gate_bias_s, glu_op, stream);
+            rp_q8_0_mmv_launch<true>(w_i2, xq, dst_d, ne00, ne01, w_gate_i2, x_bias_s, gate_bias_s, glu_op, stream);
         }
     }
     }

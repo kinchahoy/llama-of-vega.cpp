@@ -393,15 +393,17 @@ static __device__ __forceinline__ void dsv4_hc_mix_down_row(
         const int64_t j = (int64_t) h*n8 + i*WS + lane;
         float d[NT];
         if constexpr (MODE == HC_W_F32) {
-            float z[NT][8];
+            const float4 wa = ((const float4 *) (w.base + row*w.nb))[2*j + 0];
+            const float4 wb = ((const float4 *) (w.base + row*w.nb))[2*j + 1];
 #pragma unroll
             for (int t = 0; t < NT; ++t) {
                 const float4 a = ((const float4 *) zf)[((int64_t) t*DSV4_HC*n8 + j)*2 + 0];
                 const float4 b = ((const float4 *) zf)[((int64_t) t*DSV4_HC*n8 + j)*2 + 1];
-                z[t][0] = a.x; z[t][1] = a.y; z[t][2] = a.z; z[t][3] = a.w;
-                z[t][4] = b.x; z[t][5] = b.y; z[t][6] = b.z; z[t][7] = b.w;
+                float s = 0.0f;
+                s += wa.x*a.x; s += wa.y*a.y; s += wa.z*a.z; s += wa.w*a.w;
+                s += wb.x*b.x; s += wb.y*b.y; s += wb.z*b.z; s += wb.w*b.w;
+                d[t] = s;
             }
-            dsv4_hc_dotf<NT>(w, row, j, z, d);
         } else {
             float dx[NT];
             int   qx[NT][2];
@@ -425,9 +427,11 @@ static __device__ __forceinline__ void dsv4_hc_mix_down_row(
     for (int t = 0; t < NT; ++t) {
         red[h][lane*(NT + 1) + t] = bin[t];
     }
-#if !defined(GGML_USE_HIP)
+#if defined(GGML_USE_HIP)
+    __syncthreads();
+#else
     __syncwarp();
-#endif // !defined(GGML_USE_HIP)
+#endif // defined(GGML_USE_HIP)
     if (lane < NT) {
         float c = 0.0f;
         for (int l = 0; l < WS; ++l) {
@@ -454,7 +458,7 @@ static __device__ __forceinline__ void dsv4_hc_mix_down_row(
 }
 
 // blocks [0, n_lo) take the down rows, the next 4 take the inject rows
-template <int NT, int HS>
+template <int DOWN_MODE, int NT, int HS>
 static __global__ void __launch_bounds__(DSV4_HC*ggml_cuda_get_physical_warp_size()) dsv4_hc_mix_down_f32(
         const float * zf,
         const int2  * zq,
@@ -473,12 +477,8 @@ static __global__ void __launch_bounds__(DSV4_HC*ggml_cuda_get_physical_warp_siz
     const int64_t row = blockIdx.x;
     if (row >= n_lo) {
         dsv4_hc_mix_down_row<HC_W_F32, NT, HS>(zf, zq, zd, rinv, w_inject, row - n_lo, true, dst, lo_out, n_embd, n_lo, red, sums);
-    } else if (w_down.mode == HC_W_Q8_RP) {
-        dsv4_hc_mix_down_row<HC_W_Q8_RP, NT, HS>(zf, zq, zd, rinv, w_down, row, false, dst, lo_out, n_embd, n_lo, red, sums);
-    } else if (w_down.mode == HC_W_Q8) {
-        dsv4_hc_mix_down_row<HC_W_Q8, NT, HS>(zf, zq, zd, rinv, w_down, row, false, dst, lo_out, n_embd, n_lo, red, sums);
     } else {
-        dsv4_hc_mix_down_row<HC_W_F32, NT, HS>(zf, zq, zd, rinv, w_down, row, false, dst, lo_out, n_embd, n_lo, red, sums);
+        dsv4_hc_mix_down_row<DOWN_MODE, NT, HS>(zf, zq, zd, rinv, w_down, row, false, dst, lo_out, n_embd, n_lo, red, sums);
     }
 }
 
@@ -633,8 +633,12 @@ static void dsv4_hc_mix_launch(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             (const float *) x->data, (const float *) w_norm->data, zf, zq, zd, rinv, n_embd, eps);
     CUDA_CHECK(cudaGetLastError());
 
-    dsv4_hc_mix_down_f32<NT, HS><<<n_rows, DSV4_HC*ggml_cuda_info().devices[ctx.device].warp_size, 0, ctx.stream()>>>(
-            zf, zq, zd, rinv, dsv4_hc_make_w(w_down), dsv4_hc_make_w(w_inject),
+    const dsv4_hc_w wd = dsv4_hc_make_w(w_down);
+    auto down = wd.mode == HC_W_Q8_RP ? dsv4_hc_mix_down_f32<HC_W_Q8_RP, NT, HS>
+              : wd.mode == HC_W_Q8    ? dsv4_hc_mix_down_f32<HC_W_Q8, NT, HS>
+                                      : dsv4_hc_mix_down_f32<HC_W_F32, NT, HS>;
+    down<<<n_rows, DSV4_HC*ggml_cuda_info().devices[ctx.device].warp_size, 0, ctx.stream()>>>(
+            zf, zq, zd, rinv, wd, dsv4_hc_make_w(w_inject),
             (float *) dst->data, lo, n_embd, n_lo);
     CUDA_CHECK(cudaGetLastError());
 
@@ -764,12 +768,12 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     const ggml_tensor * residual = dst->src[1];
     const ggml_tensor * comb     = dst->src[3];
 
-    // when fused, read the raw post weights from before the SCALE -> SIGMOID -> SCALE chain
-    const bool          gated = gate_scale_in != nullptr;
-    const ggml_tensor * post  = gated ? gate_scale_in->src[0] : dst->src[2];
+    // when fused, read the raw post weights from before SCALE -> SIGMOID -> SCALE or SIGMOID -> SCALE
+    const bool          gated = gate_scale_out != nullptr;
+    const ggml_tensor * post  = gate_scale_in ? gate_scale_in->src[0] : (gated ? gate_scale_out->src[0]->src[0] : dst->src[2]);
 
-    const float gate_in  = gated ? ggml_get_op_params_f32(gate_scale_in,  0) : 1.0f;
-    const float gate_out = gated ? ggml_get_op_params_f32(gate_scale_out, 0) : 1.0f;
+    const float gate_in  = gate_scale_in ? ggml_get_op_params_f32(gate_scale_in,  0) : 1.0f;
+    const float gate_out = gated         ? ggml_get_op_params_f32(gate_scale_out, 0) : 1.0f;
 
     GGML_ASSERT(x->type == GGML_TYPE_F32);
     GGML_ASSERT(residual->type == GGML_TYPE_F32);

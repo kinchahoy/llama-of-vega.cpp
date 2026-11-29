@@ -188,35 +188,14 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         ggml_build_forward_expand(gf,
                 ggml_set_rows(ctx0, ssm_states_all, rows, inp->s_write));
     } else {
-        // Plane-indexed fallback for recurrent architectures which have not opted into the ring.
-        // Move surviving snapshots before overwriting the newest planes.
-        const int64_t n_keep = K - n_written;
-        ggml_tensor * shifted = nullptr;
-        if (n_keep > 0) {
-            ggml_tensor * old_planes = ggml_view_3d(ctx0, ssm_states_all,
-                    D, n_seqs, n_keep,
-                    ssm_states_all->nb[1],
-                    (size_t) mem_size * row_size,
-                    (size_t) kv_head * row_size);
-            shifted = ggml_cont(ctx0, old_planes);
-            ggml_build_forward_expand(gf, shifted);
-        }
-
+        // Plane-indexed fallback: rollback depth rs_max is bounded by n_written, so shifting
+        // older planes is dead work (and would copy rejected states after a rollback).
         ggml_tensor * dst = ggml_view_3d(ctx0, ssm_states_all,
                 D, n_seqs, n_written,
                 ssm_states_all->nb[1],
                 (size_t) mem_size * row_size,
                 (size_t) kv_head * row_size);
         ggml_build_forward_expand(gf, ggml_cpy(ctx0, src, dst));
-
-        if (shifted != nullptr) {
-            ggml_tensor * shift_dst = ggml_view_3d(ctx0, ssm_states_all,
-                    D, n_seqs, n_keep,
-                    ssm_states_all->nb[1],
-                    (size_t) mem_size * row_size,
-                    (size_t) (kv_head + (uint32_t) n_written * mem_size) * row_size);
-            ggml_build_forward_expand(gf, ggml_cpy(ctx0, shifted, shift_dst));
-        }
     }
 
     return output;

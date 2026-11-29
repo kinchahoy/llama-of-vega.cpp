@@ -10,9 +10,9 @@
 #define SGEMM_BK 16
 #define SGEMM_PAD 4
 
-template <int BM, int BN>
+template <int BM, int BN, ggml_type SRC0_TYPE>
 static __global__ void __launch_bounds__((BM/4)*(BN/4)) sgemm_f32_kernel(
-        const float * __restrict__ A, const float * __restrict__ B, float * __restrict__ D,
+        const void * __restrict__ A_void, const float * __restrict__ B, float * __restrict__ D,
         const int M, const int N, const int K, const int k_per_split, const int64_t lda, const int64_t ldb, const int64_t ldd) {
     constexpr int NT = (BM/4)*(BN/4);
     __shared__ float As[SGEMM_BK][BM + SGEMM_PAD];
@@ -36,7 +36,23 @@ static __global__ void __launch_bounds__((BM/4)*(BN/4)) sgemm_f32_kernel(
             const int c = (i % (SGEMM_BK/4))*4;
             float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             if (m0 + r < M) {
-                v = *(const float4 *) (A + (m0 + r)*lda + k0 + c);
+                if constexpr (SRC0_TYPE == GGML_TYPE_F32) {
+                    const float * A = (const float *) A_void;
+                    v = *(const float4 *) (A + (m0 + r)*lda + k0 + c);
+                } else if constexpr (SRC0_TYPE == GGML_TYPE_BF16) {
+                    const uint16_t * A = (const uint16_t *) A_void;
+                    const uint2 u = *(const uint2 *) (A + (m0 + r)*lda + k0 + c);
+                    v.x = __uint_as_float((u.x & 0xFFFFu) << 16);
+                    v.y = __uint_as_float(u.x & 0xFFFF0000u);
+                    v.z = __uint_as_float((u.y & 0xFFFFu) << 16);
+                    v.w = __uint_as_float(u.y & 0xFFFF0000u);
+                } else if constexpr (SRC0_TYPE == GGML_TYPE_F16) {
+                    const half * A = (const half *) A_void;
+                    const half2 * h2 = (const half2 *) (A + (m0 + r)*lda + k0 + c);
+                    const float2 lo = __half22float2(h2[0]);
+                    const float2 hi = __half22float2(h2[1]);
+                    v = make_float4(lo.x, lo.y, hi.x, hi.y);
+                }
             }
             As[c + 0][r] = v.x; As[c + 1][r] = v.y; As[c + 2][r] = v.z; As[c + 3][r] = v.w;
         }
@@ -102,28 +118,34 @@ bool ggml_cuda_should_use_sgemm_f32(const ggml_tensor * src0, const ggml_tensor 
         const char * e = getenv("GGML_CUDA_SGEMM_F32");
         return e == nullptr || atoi(e) != 0;
     }();
-    return enabled && GGML_CUDA_CC_IS_GCN(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)
-        && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32
-        && src0->ne[0] > 0 && src0->ne[1] > 0 && src0->ne[2] == 1 && src0->ne[3] == 1
+    if (!enabled || !GGML_CUDA_CC_IS_GCN(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
+        return false;
+    }
+    const bool ok_t0 = src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_F16;
+    if (!ok_t0 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const size_t es0    = ggml_type_size(src0->type);
+    const size_t align0 = es0 * 4; // float4 (16B) for F32, uint2 (8B) for BF16/F16
+    return src0->ne[0] >= 256 && src0->ne[1] > 0 && src0->ne[2] == 1 && src0->ne[3] == 1
         && src1->ne[2] == 1 && src1->ne[3] == 1
         && dst->ne[0] == src0->ne[1] && dst->ne[1] == src1->ne[1] && dst->ne[2] == 1 && dst->ne[3] == 1
-        && src0->nb[0] == sizeof(float) && src1->nb[0] == sizeof(float)
-        && src0->nb[1] >= (size_t) src0->ne[0]*sizeof(float) && src1->nb[1] >= (size_t) src1->ne[0]*sizeof(float)
+        && src0->nb[0] == es0 && src1->nb[0] == sizeof(float)
+        && src0->nb[1] >= (size_t) src0->ne[0]*es0 && src1->nb[1] >= (size_t) src1->ne[0]*sizeof(float)
         && src0->ne[0] % SGEMM_BK == 0
-        && src0->nb[1] % 16 == 0 && src1->nb[1] % 16 == 0
-        && (uintptr_t) src0->data % 16 == 0 && (uintptr_t) src1->data % 16 == 0
+        && src0->nb[1] % align0 == 0 && src1->nb[1] % 16 == 0
+        && (uintptr_t) src0->data % align0 == 0 && (uintptr_t) src1->data % 16 == 0
         && ggml_is_contiguous(dst)
         && src0->ne[0] == src1->ne[0]
-        && src1->ne[1] > 16 && src1->ne[1] <= 8192 && src0->ne[1] < 128
-        && (strstr(src0->name, ".hc_") || strncmp(src0->name, "output_hc_", 10) == 0
-            || strstr(src0->name, ".ssm_alpha") || strstr(src0->name, ".ssm_beta"));
+        && src1->ne[1] > 16 && src1->ne[1] <= 8192 && src0->ne[1] < 128;
 }
 
-template <int BM, int BN>
+template <int BM, int BN, ggml_type SRC0_TYPE>
 static void sgemm_f32_launch(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const int split) {
     const int M = src0->ne[1];
     const int N = src1->ne[1];
     const int K = src0->ne[0];
+    const size_t es0 = ggml_type_size(SRC0_TYPE);
     const int64_t ldd = dst->nb[1]/sizeof(float);
     const int k_per_split = (K/SGEMM_BK + split - 1)/split*SGEMM_BK;
     const int n_split = (K + k_per_split - 1)/k_per_split;
@@ -135,9 +157,9 @@ static void sgemm_f32_launch(ggml_backend_cuda_context & ctx, const ggml_tensor 
         partial.alloc((size_t) n_split*N*ldd);
         out = partial.get();
     }
-    sgemm_f32_kernel<BM, BN><<<grid, (BM/4)*(BN/4), 0, ctx.stream()>>>(
-        (const float *) src0->data, (const float *) src1->data, out,
-        M, N, K, k_per_split, src0->nb[1]/sizeof(float), src1->nb[1]/sizeof(float), ldd);
+    sgemm_f32_kernel<BM, BN, SRC0_TYPE><<<grid, (BM/4)*(BN/4), 0, ctx.stream()>>>(
+        src0->data, (const float *) src1->data, out,
+        M, N, K, k_per_split, src0->nb[1]/es0, src1->nb[1]/sizeof(float), ldd);
     CUDA_CHECK(cudaGetLastError());
     if (n_split > 1) {
         sgemm_f32_reduce<<<dim3((M + 127)/128, N), 128, 0, ctx.stream()>>>(partial.get(), (float *) dst->data, M, N, n_split, ldd);
@@ -146,5 +168,10 @@ static void sgemm_f32_launch(ggml_backend_cuda_context & ctx, const ggml_tensor 
 }
 
 void ggml_cuda_sgemm_f32(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
-    sgemm_f32_launch<32, 32>(ctx, src0, src1, dst, 8);
+    switch (src0->type) {
+        case GGML_TYPE_F32:  sgemm_f32_launch<32, 32, GGML_TYPE_F32> (ctx, src0, src1, dst, 8); break;
+        case GGML_TYPE_BF16: sgemm_f32_launch<32, 32, GGML_TYPE_BF16>(ctx, src0, src1, dst, 8); break;
+        case GGML_TYPE_F16:  sgemm_f32_launch<32, 32, GGML_TYPE_F16> (ctx, src0, src1, dst, 8); break;
+        default: GGML_ABORT("unsupported type");
+    }
 }

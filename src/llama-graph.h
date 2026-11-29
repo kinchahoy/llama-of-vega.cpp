@@ -820,8 +820,9 @@ public:
     ggml_tensor * self_rel_pos     = nullptr; // I32 [n_kv,     n_batch]
     ggml_tensor * self_rel_pos_swa = nullptr; // I32 [n_kv_swa, n_batch]
 
-    // [base, swa] K/V cells of the banded attention, 0 = dense
+    // [base, swa] K/V cells of the banded attention, 0 = dense; q0_banded is 1-based ring query-0 cell (0 = unwrapped)
     uint32_t n_kv_banded[2] = { 0, 0 };
+    uint32_t q0_banded[2]   = { 0, 0 };
     bool     banded         = false;
 
     const uint32_t extent;
@@ -980,6 +981,7 @@ struct llm_graph_params {
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
+            cparams.mtp_prefill_kv_only     == other.cparams.mtp_prefill_kv_only     &&
             cparams.causal_attn             == other.cparams.causal_attn             &&
             layer_inp_dev == other.layer_inp_dev &&
             layer_inp_src == other.layer_inp_src &&

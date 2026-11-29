@@ -1317,12 +1317,14 @@ void launch_fattn(
     memcpy(&max_bias,      (const float *) KQV->op_params + 1, sizeof(float));
     memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
 
-    // banded: the tile kernel takes rel in the sinks slot and the per-query sinks in the kv_rows slot, -max_bias is the extent
+    // banded: the tile kernel takes rel in the sinks slot and the per-query sinks in the kv_rows slot,
+    // -max_bias is the extent, and logit_softcap carries 1-based ring_q0 (0 = unwrapped default ne11 - n_q).
     if (rel) {
-        max_bias = -float(rel->ne[0]);
+        max_bias      = -float(rel->ne[0]);
+        logit_softcap = float(ggml_get_op_params_i32(KQV, 4));
     }
 
-    if (logit_softcap != 0.0f) {
+    if (!rel && logit_softcap != 0.0f) {
         scale /= logit_softcap;
     }
 

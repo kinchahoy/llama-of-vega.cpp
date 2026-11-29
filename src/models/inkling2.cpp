@@ -308,6 +308,9 @@ bool llama_model_inkling2::graph::use_banded(int il, bool swa) {
     const auto type_ok = [](ggml_type t) {
         return t == GGML_TYPE_F32 || t == GGML_TYPE_F16 || t == GGML_TYPE_BF16 || ggml_is_quantized(t);
     };
+    if (inp->q0_banded[swa] > 0 && (cache->type_k() != GGML_TYPE_F16 || cache->type_v() != GGML_TYPE_F16)) {
+        return false;
+    }
     if (!(inp->n_kv_banded[swa] > 0 && (hd == 64 || hd == 128) && hparams.n_embd_head_v(il) == hd &&
             type_ok(cache->type_k()) && type_ok(cache->type_v()) && !cache->get_k_scale(il) && !cache->get_v_scale(il) &&
             (swa ? attn->self_attn_mask_swa.raw : attn->self_attn_mask.raw)->ne[3] == 1)) {
@@ -315,6 +318,9 @@ bool llama_model_inkling2::graph::use_banded(int il, bool swa) {
     }
     ggml_backend_dev_t dev = model.dev_layer(il);
     if (!dev) {
+        return false;
+    }
+    if (inp->q0_banded[swa] > 0 && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
         return false;
     }
     for (const auto & [key, ok] : banded_dev_ok) {
@@ -348,10 +354,10 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
         return env == nullptr || atoi(env) != 0;
     }();
 
-    // banded FA needs a position-contiguous cache; small ubatches stay dense for graph reuse
+    // banded FA needs a position-contiguous cache (or cyclic SWA ring); small ubatches stay dense for graph reuse
     inp->banded = banded_attn && cparams.flash_attn && n_tokens > n_tokens_banded_min;
     for (int i = 0; i < 2 && inp->banded; ++i) {
-        inp->n_kv_banded[i] = (i ? attn->mctx->get_swa() : attn->mctx->get_base())->get_n_kv_pos_contiguous();
+        inp->n_kv_banded[i] = (i ? attn->mctx->get_swa() : attn->mctx->get_base())->get_n_kv_pos_contiguous(&inp->q0_banded[i]);
     }
 
     ggml_tensor * inp_pos = build_inp_pos();
@@ -499,6 +505,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             ggml_tensor * rel_b = ggml_mul_mat(ctx0, layer.attn_rel_bias, Rcur);
             rel_b = ggml_reshape_4d(ctx0, rel_b, rel_b->ne[0], n_head, n_tokens, 1);
             cur = ggml_flash_attn_ext_banded(ctx0, q_fa, k_fa, v_fa, m, rel_b, 1.0f/sqrtf(n_embd_head), rel_b->ne[0]);
+            if (inp->q0_banded[is_swa] > 0) {
+                cur->op_params[4] = (int32_t) inp->q0_banded[is_swa];
+            }
             ggml_flash_attn_ext_add_sinks(cur, ggml_reshape_3d(ctx0, sinks, n_head, n_tokens, 1));
             ggml_prec_set_acc(cur, GGML_PREC_F32);
             res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN, cur, il});

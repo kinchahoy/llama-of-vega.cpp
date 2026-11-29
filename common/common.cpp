@@ -1722,11 +1722,11 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
                   COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != params.speculative.types.end();
     const bool tensor_mirror_output = spec_dspark;
 
-    // Repacking changes the verification rounding, which can lower DSpark acceptance.
-    // LLAMA_DSPARK_REPACK=1 repacks the target and the draft anyway (faster verify step).
+    // Repack DSpark target and draft by default (faster PP and verify on gfx906).
+    // Set LLAMA_DSPARK_REPACK=0 to disable repacking if checking rounding sensitivity.
     if (spec_dspark) {
         const char * e = getenv("LLAMA_DSPARK_REPACK");
-        if (e == nullptr || atoi(e) == 0) {
+        if (e != nullptr && atoi(e) == 0) {
             mparams.use_extra_bufts = false;
         }
     }

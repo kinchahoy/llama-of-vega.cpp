@@ -1,0 +1,18 @@
+# Example local operator override (copy to docker/compose.local.yml, which is gitignored).
+#
+# Use with:
+#   ./docker/build-local.sh ./build-current
+#   docker compose -f docker/compose.yml -f docker/compose.local.yml up -d
+#
+# Compatible with Dockge stacks (uses pull_policy: never so Dockge keeps your local image).
+
+services:
+  llama-of-vega:
+    pull_policy: never
+    environment:
+      LLAMA_OFFLINE: "1"
+      HIP_VISIBLE_DEVICES: "0,1"
+    volumes:
+      # Read-only HF cache + local custom GGUF directory (paths referenced by models.local.ini)
+      - "${HF_CACHE:-~/.cache/huggingface}:/home/llama/.cache/huggingface:ro"
+      - "/path/to/local/models:/models:ro"

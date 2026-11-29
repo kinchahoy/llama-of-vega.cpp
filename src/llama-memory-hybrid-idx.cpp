@@ -854,9 +854,21 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         std::fill(npos, npos + 4*n_new_g, 0);
     }
 
-    // the reps of all pools, the padded new entries must not write them
+    // the reps of all pools, the padded new entries must not write them (generation-stamped to avoid O(n_cells) memset per token)
     const int64_t n_cells = (int64_t) kv_size*n_stream_kv;
-    std::vector<uint8_t> is_rep(n_new_g > n_new ? n_cells : 0, 0);
+    const bool need_is_rep = n_new_g > n_new;
+    thread_local std::vector<uint32_t> is_rep_gen;
+    thread_local uint32_t is_rep_epoch = 0;
+    if (need_is_rep) {
+        if ((int64_t) is_rep_gen.size() < n_cells) {
+            is_rep_gen.assign(n_cells, 0);
+            is_rep_epoch = 0;
+        }
+        if (++is_rep_epoch == 0) {
+            std::fill(is_rep_gen.begin(), is_rep_gen.end(), 0);
+            is_rep_epoch = 1;
+        }
+    }
 
     uint32_t i_new  = 0;
     uint32_t ip_all = 0;
@@ -869,8 +881,8 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
             // The pooled key lives in the last member's row.
             const uint32_t rep = sq.cells[j + kpool - 1].second;
-            if (!is_rep.empty()) {
-                is_rep[gcell(sq, rep)] = 1;
+            if (need_is_rep) {
+                is_rep_gen[gcell(sq, rep)] = is_rep_epoch;
             }
 
             if (st.is_new[ip_all] == st.generation) {
@@ -914,7 +926,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     if (n_new_g > n_new) {
         int64_t pad_cell = 0;
         for (uint32_t i = n_new; i < n_new_g; ++i, ++pad_cell) {
-            while (pad_cell < n_cells && is_rep[pad_cell]) {
+            while (pad_cell < n_cells && is_rep_gen[pad_cell] == is_rep_epoch) {
                 ++pad_cell;
             }
             GGML_ASSERT(pad_cell < n_cells);

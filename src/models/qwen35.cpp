@@ -593,7 +593,7 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     // (process_decode reads the TRUNK hidden, batch logits=0). So when LLAMA_MTP_PREFILL_KV_ONLY is
     // armed, build + store ONLY K/V (identical to the full path) and skip Q/attention/gate/wo/FFN/
     // output - removing the O(n^2) attention and the FFN that dominate the replay cost.
-    if (cparams.mtp_prefill_kv_only) {
+    if (cparams.mtp_prefill_kv_only && n_outputs == 0 && layer.wk != nullptr && layer.wv != nullptr) {
         ggml_tensor * Kc = build_lora_mm(layer.wk, cur, layer.wk_s);
         Kc = ggml_reshape_3d(ctx0, Kc, n_embd_head, n_head_kv, n_tokens);
         Kc = build_norm(Kc, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il);
@@ -683,6 +683,11 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
 
     cb(cur, "h_nextn", -1);
     res->t_h_nextn = cur;
+
+    if (n_outputs == 0) {
+        ggml_build_forward_expand(gf, cur);
+        return;
+    }
 
     if (inp_out_ids) {
         cur = ggml_get_rows(ctx0, cur, inp_out_ids);

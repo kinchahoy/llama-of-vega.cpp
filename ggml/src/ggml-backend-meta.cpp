@@ -256,6 +256,13 @@ static bool ggml_backend_meta_device_supports_op(ggml_backend_dev_t dev, const g
                 }();
                 if (!convert) return false;
             } break;
+            case GGML_TYPE_NVFP4: {
+                static const bool nvfp4 = [] {
+                    const char * env = getenv("GGML_CUDA_REPACK_NVFP4");
+                    return env == nullptr || atoi(env) != 0;
+                }();
+                if (!nvfp4 || !ok_mmid || ggml_n_dims(w) != 3 || w->ne[0] % 64 != 0) return false;
+            } break;
             default:
                 return false;
         }
@@ -3832,20 +3839,6 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
 
         auto * tge = backend_ctx->tg_lookup(cgraph->uid);
 
-        // The token graph records every kernel of the token, so the lanes' own per-subgraph caches only add recording work on top.
-        // By default they stay on until a token graph is about to be captured: a context whose graphs never capture
-        // (a draft that alternates two shapes) keeps them.
-        if (!backend_ctx->inner_graphs_disabled &&
-                backend_ctx->graph_cache_disable != nullptr && (!tge->runs.empty() ||
-                 (!tge->failed && tge->warm + 1 > backend_ctx->tg_warm_needed))) {
-            for (size_t j = 0; j < n_backends; j++) {
-                backend_ctx->graph_cache_disable(backend_ctx->backend_configs[j].backend);
-            }
-            backend_ctx->inner_graphs_disabled = true;
-            GGML_LOG_DEBUG("%s: token graph owns the token, per-subgraph graph caches off\n", __func__);
-        }
-
-
         // Replay. Each run is one launch per lane.
         if (!tge->runs.empty()) {
             bool ready = true;
@@ -3885,20 +3878,19 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 bool open = false;
                 for (size_t i = 0; i < n_cap; i++) {
                     const auto & sg = backend_ctx->subgraphs[i];
+                    if (sg.closure == ggml_backend_meta_context::subgraph_closure::BCAST ||
+                        sg.closure == ggml_backend_meta_context::subgraph_closure::GATHER) {
+                        // Host-side copy / gather cannot be captured - fall back to per-subgraph dispatch.
+                        runs.clear();
+                        open = false;
+                        break;
+                    }
                     if (!open) {
                         cur = {};
                         cur.i_beg = i;
                         open = true;
                     }
                     cur.i_end = i + 1;
-                    if (sg.closure == ggml_backend_meta_context::subgraph_closure::BCAST) {
-                        // The broadcast is a host-side copy that capture cannot
-                        // record - fall back to per-subgraph dispatch. Close the run or
-                        // the post-loop push turns this rejection into a partial capture.
-                        runs.clear();
-                        open = false;
-                        break;
-                    }
                 }
                 if (open) {
                     runs.push_back(cur);
@@ -3915,6 +3907,15 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 GGML_LOG_DEBUG("%s: uid %zu not eligible for token graph\n",
                                __func__, (size_t) cgraph->uid);
             } else {
+                // Disable per-subgraph inner graphs only once capture is confirmed eligible.
+                if (!backend_ctx->inner_graphs_disabled && backend_ctx->graph_cache_disable != nullptr) {
+                    for (size_t j = 0; j < n_backends; j++) {
+                        backend_ctx->graph_cache_disable(backend_ctx->backend_configs[j].backend);
+                    }
+                    backend_ctx->inner_graphs_disabled = true;
+                    GGML_LOG_DEBUG("%s: token graph owns the token, per-subgraph graph caches off\n", __func__);
+                }
+
                 backend_ctx->tg_free_entry(*tge);
                 tge->runs    = runs;
                 tge->covered = n_cap;
@@ -3958,8 +3959,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                         }
 
                         void * exec = backend_ctx->tg_capture_end(bj);
-                        if (!ok || exec == nullptr) { ok = false; break; }
                         r.exec[k] = exec;
+                        if (!ok || exec == nullptr) { ok = false; break; }
                     }
                 }
 

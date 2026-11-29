@@ -29,7 +29,7 @@ __device__ void softmax_warp_inplace(float (&vals)[experts_per_thread], const in
     for (int i = 0; i < experts_per_thread; i++) {
         const int  idx    = lane + i * warp_size;
         const bool active = !use_limit || (idx < limit);
-        group_reductions[i] = warp_reduce_max(active ? vals[i] : -INFINITY);
+        group_reductions[i] = warp_reduce_max<warp_size>(active ? vals[i] : -INFINITY);
     }
 
     float max_val = -INFINITY;
@@ -53,7 +53,7 @@ __device__ void softmax_warp_inplace(float (&vals)[experts_per_thread], const in
         } else {
             vals[i] = 0.f;
         }
-        group_reductions[i] = warp_reduce_sum(vals[i]);
+        group_reductions[i] = warp_reduce_sum<warp_size>(vals[i]);
     }
 
     float sum = 0.f;

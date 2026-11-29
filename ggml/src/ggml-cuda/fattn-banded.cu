@@ -911,6 +911,8 @@ static bool fattn_banded_mma_tile_type(ggml_type type) {
     return !disabled && (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_0);
 }
 
+static bool fattn_banded_tile_usable(const ggml_tensor * dst);
+
 bool ggml_cuda_flash_attn_ext_banded_supported(int device, const ggml_tensor * dst) {
     GGML_UNUSED(device);
 #if defined(GGML_USE_MUSA)
@@ -957,6 +959,9 @@ bool ggml_cuda_flash_attn_ext_banded_supported(int device, const ggml_tensor * d
         !fattn_banded_type_supported(rel->type)) {
         return false;
     }
+    if (ggml_get_op_params_i32(dst, 4) > 0 && !fattn_banded_tile_usable(dst)) {
+        return false;
+    }
     if ((q->ne[0] != 64 && q->ne[0] != 128) || v->ne[0] != q->ne[0] || k->ne[0] != q->ne[0]) {
         return false;
     }
@@ -994,7 +999,7 @@ static bool fattn_banded_mma_usable(const int device, const ggml_tensor * dst) {
         const char * env = getenv("GGML_CUDA_DISABLE_BANDED_MMA");
         return env != nullptr && atoi(env) != 0;
     }();
-    if (disabled) {
+    if (disabled || ggml_get_op_params_i32(dst, 4) > 0) {
         return false;
     }
     if (!turing_mma_available(ggml_cuda_info().devices[device].cc)) {

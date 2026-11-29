@@ -8,6 +8,9 @@ static __global__ void flashnext_iq4_repacked_grouped(
     constexpr int lanes = 16;
     constexpr int rows_per_block = 8;
     const uint32_t a = blockIdx.y;
+    if (a >= (uint32_t) bounds[experts]) {
+        return;
+    }
     const uint32_t expert = expert_bounds_search(bounds, experts, a);
     if ((a - bounds[expert]) % 8 != 0) {
         return;

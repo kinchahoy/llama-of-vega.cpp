@@ -19,20 +19,62 @@ static __global__ void repack_tile_off(
         const int32_t * __restrict__ expert_bounds, int32_t * __restrict__ tile_off,
         repack_tile_meta * __restrict__ tile_meta, const int n_expert) {
 #if defined(GGML_USE_HIP) && defined(__gfx906__)
-    if (threadIdx.x != 0 || blockIdx.x != 0) {
-        return;
+    // Single-block parallel scan over experts: replaces 1-thread serial loop (~17 ms in PP2K).
+    constexpr int NTHR = 256;
+    __shared__ int s_chunk_sum[NTHR / 64];
+    __shared__ int s_base;
+
+    const int tid  = threadIdx.x;
+    const int wid  = tid >> 6;
+    const int lane = tid & 63;
+
+    if (tid == 0) {
+        tile_off[0] = 0;
+        s_base = 0;
     }
-    int acc = 0;
-    tile_off[0] = 0;
-    for (int e = 0; e < n_expert; e++) {
-        const int cnt = expert_bounds[e + 1] - expert_bounds[e];
+    __syncthreads();
+
+    for (int e0 = 0; e0 < n_expert; e0 += NTHR) {
+        const int e   = e0 + tid;
+        const int b0  = e < n_expert ? expert_bounds[e] : 0;
+        const int cnt = e < n_expert ? (expert_bounds[e + 1] - b0) : 0;
         const int nt  = (cnt + BN - 1) / BN;
-        for (int t = 0; t < nt; t++) {
-            tile_meta[acc + t].expert = (uint32_t) e;
-            tile_meta[acc + t].a_base = (uint32_t) expert_bounds[e] + (uint32_t) t * BN;
+
+        // Inclusive scan within 64-lane wave.
+        int x = nt;
+#pragma unroll
+        for (int off = 1; off < 64; off <<= 1) {
+            const int y = __shfl_up(x, off, 64);
+            if (lane >= off) { x += y; }
         }
-        acc += nt;
-        tile_off[e + 1] = acc;
+        if (lane == 63) {
+            s_chunk_sum[wid] = x;
+        }
+        __syncthreads();
+
+        int wave_off = s_base;
+#pragma unroll
+        for (int w = 0; w < NTHR / 64; w++) {
+            if (w < wid) { wave_off += s_chunk_sum[w]; }
+        }
+        const int excl = wave_off + x - nt;
+        const int incl = wave_off + x;
+
+        if (e < n_expert) {
+            tile_off[e + 1] = incl;
+            for (int t = 0; t < nt; t++) {
+                tile_meta[excl + t].expert = (uint32_t) e;
+                tile_meta[excl + t].a_base = (uint32_t) b0 + (uint32_t) t * BN;
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int total = s_base;
+#pragma unroll
+            for (int w = 0; w < NTHR / 64; w++) { total += s_chunk_sum[w]; }
+            s_base = total;
+        }
+        __syncthreads();
     }
 #else
     GGML_UNUSED_VARS(expert_bounds, tile_off, tile_meta, n_expert);
@@ -1272,6 +1314,9 @@ static __global__ void mul_mat_vec_repacked_id1(
         const size_t expert_stride, const uint32_t xs, const uint32_t ys) {
 #if defined(GGML_USE_HIP) && defined(__gfx906__)
     const uint32_t a = blockIdx.y;
+    if (a >= (uint32_t) expert_bounds[n_expert]) {
+        return;
+    }
     const uint32_t e = expert_bounds_search(expert_bounds, n_expert, a);
     mul_mat_vec_repacked_nc_impl<ROWS, NWAVES, 1, RPL, false, 64, WT>(
         wbase + (size_t) e * expert_stride,
@@ -1298,6 +1343,9 @@ static __global__ void mul_mat_vec_repacked_id1_fused(
         const float * __restrict__ gate_bias, const ggml_glu_op glu_op) {
 #if defined(GGML_USE_HIP) && defined(__gfx906__)
     const uint32_t a = blockIdx.y;
+    if (a >= (uint32_t) expert_bounds[n_expert]) {
+        return;
+    }
     const uint32_t e = expert_bounds_search(expert_bounds, n_expert, a);
     mul_mat_vec_repacked_nc_impl<ROWS, NWAVES, 1, RPL, true, 64, WT>(
         wbase + (size_t) e * expert_stride,

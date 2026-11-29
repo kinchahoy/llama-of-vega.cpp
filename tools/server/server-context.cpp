@@ -449,6 +449,7 @@ struct server_slot {
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
+        sampled        = LLAMA_TOKEN_NULL;
 
         last_nl_pos    = 0;
         generated      = {};

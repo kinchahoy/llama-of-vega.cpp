@@ -3698,7 +3698,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                            : il <  hparams.n_layer() && !hparams.is_recr(il);
                         };
                         filter_recr = [&, mtp_ctx](uint32_t il) {
-                            if (il >= layers.size() || layers[il].ssm_out == nullptr) {
+                            const bool has_recr = arch == LLM_ARCH_MINIMAX_01
+                                    ? (layers[il].wo != nullptr)
+                                    : (layers[il].ssm_out != nullptr);
+                            if (il >= layers.size() || !has_recr) {
                                 return false;
                             }
                             return mtp_ctx ? il >= hparams.n_layer()

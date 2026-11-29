@@ -1447,6 +1447,7 @@ public:
                         __func__, rc, (int) pc.n, (int) pc.p0);
                 return false;
             }
+            store_context_features(pc.seq_id, pc.n);
         }
 
         return true;
@@ -1723,16 +1724,23 @@ public:
         return true;
     }
 
-    void draft(common_speculative_draft_params_vec & dparams) override {
-        auto & ctx_dft = params.ctx_dft;
-
-        // the draft KV must hold the whole prompt before the noise block decodes
+    bool ensure_replayed(common_speculative_draft_params_vec & dparams) {
         lazy_begun = false;
         if (!replay_join() || (!pending.empty() && !flush_pending())) {
             LOG_ERR("%s: deferred prompt encode replay failed - skipping drafts\n", __func__);
             for (auto & dp : dparams) {
                 dp.drafting = false;
             }
+            return false;
+        }
+        return true;
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        auto & ctx_dft = params.ctx_dft;
+
+        // the draft KV must hold the whole prompt before the noise block decodes
+        if (!ensure_replayed(dparams)) {
             return;
         }
 
@@ -1868,6 +1876,10 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
 
+        if (!ensure_replayed(dparams)) {
+            return;
+        }
+
         batch.clear();
 
         // build one batch holding every drafting sequence's noise block into a single decode
@@ -1988,6 +2000,9 @@ struct common_speculative_impl_inkling2_dspark final : public common_speculative
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
+        if (!ensure_replayed(dparams)) {
+            return;
+        }
         auto * ctx = params.ctx_dft;
         const size_t width = n_embd_dec;
         struct block_data {
@@ -2177,6 +2192,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
 
+        if (!ensure_replayed(dparams)) {
+            return;
+        }
+
         batch.clear();
 
         // build one batch holding every drafting sequence's noise block into a single decode
@@ -2327,6 +2346,10 @@ struct common_speculative_impl_draft_lilicorr final : public common_speculative_
 
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
+
+        if (!ensure_replayed(dparams)) {
+            return;
+        }
 
         batch.clear();
 
@@ -2635,6 +2658,23 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         backend_chains.clear();
     }
 
+    bool reset(llama_seq_id seq_id) override {
+        lazy_begun = false;
+        const bool had_pending = !prefill_chunks.empty();
+        prefill_chunks.clear();
+        if (deferred_prefill) {
+            auto * ctx_tgt = this->params.ctx_tgt;
+            const int32_t n_ctx_tgt = (int32_t) llama_n_ctx(ctx_tgt);
+            prefill_accum_base = llama_set_embeddings_pre_norm_accum(ctx_tgt, n_ctx_tgt);
+            prefilling = (prefill_accum_base != nullptr);
+            deferred_prefill_failed = false;
+        }
+        if (seq_id >= 0 && seq_id < (llama_seq_id) smpls.size()) {
+            common_sampler_reset(smpls[seq_id].get());
+        }
+        return had_pending;
+    }
+
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         // reset here rather than per round, or two identical requests differ
         common_sampler_reset(smpls[seq_id].get());
@@ -2646,7 +2686,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (adaptive_disable && seq_id >= 0 && seq_id < (llama_seq_id) disabled.size()) {
             disabled[seq_id] = false;
             if (pre_norm_disabled) {
-                llama_set_embeddings_nextn(params.ctx_tgt, true, /*masked*/ false);
+                llama_set_embeddings_nextn(params.ctx_tgt, true, /*masked*/ is_mem_shared);
                 llama_set_embeddings_nextn(params.ctx_dft, true, /*masked*/ true);
                 pre_norm_disabled = false;
             }

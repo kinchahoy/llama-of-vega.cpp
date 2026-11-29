@@ -1402,18 +1402,13 @@ static ggml_tensor * qwen4exp_conv_windows(
     const int64_t n_new_cols = conv_input->ne[0] - state_cols;
     GGML_ASSERT(n_snap > 0 && n_snap <= n_new_cols && n_snap <= n_planes);
     const int64_t first_col = n_new_cols - n_snap + 1;
-    ggml_tensor * windows = nullptr;
-    for (int64_t snap = 0; snap < n_planes; ++snap) {
-        ggml_tensor * window = ggml_view_3d(ctx0, conv_input,
-                state_cols, channels, n_seqs,
-                conv_input->nb[1], conv_input->nb[2],
-                ggml_row_size(conv_input->type, first_col + std::min(snap, n_snap - 1)));
-        window = ggml_reshape_3d(ctx0, ggml_cont(ctx0, window), state_cols * channels, 1, n_seqs);
-        windows = windows == nullptr ? window : ggml_concat(ctx0, windows, window, 1);
-    }
-    windows = ggml_view_3d(ctx0, windows, state_cols * channels, n_snap, n_seqs,
-            windows->nb[1], windows->nb[2], 0);
-    return ggml_cont(ctx0, windows);
+    const size_t  es        = ggml_element_size(conv_input);
+    ggml_tensor * windows   = ggml_view_4d(ctx0, conv_input,
+            state_cols, n_snap, channels, n_seqs,
+            es, conv_input->nb[1], conv_input->nb[2],
+            es * first_col);
+    windows = ggml_cont(ctx0, ggml_permute(ctx0, windows, 0, 2, 1, 3));
+    return ggml_reshape_3d(ctx0, windows, state_cols * channels, n_snap, n_seqs);
 }
 
 // Read a conv history out of its own recurrent row and write the new tail back.

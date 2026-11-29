@@ -42,6 +42,17 @@ static int          s_upl_turn[GGML_CUDA_MAX_DEVICES] = {};
 static cudaStream_t s_upl_stream[GGML_CUDA_MAX_DEVICES] = {};
 static std::mutex   s_upl_mutex;
 
+struct dev_staging {
+    uint8_t *    buf     = nullptr;
+    size_t       cap     = 0;
+    const void * key     = nullptr;
+    size_t       filled  = 0;
+    cudaEvent_t  ev      = nullptr;
+    bool         ev_live = false;
+};
+static dev_staging  s_stage[GGML_CUDA_MAX_DEVICES][2];
+static int          s_stage_turn[GGML_CUDA_MAX_DEVICES] = {};
+
 // Repack one tensor into the GCN layout (per-expert stride repack_gcn_nbytes) and
 // upload it; the source may be the host upload buffer or an accumulated staging copy.
 // Activation witness, once per type and device: the server suppresses INFO, so an A/B log must carry a WARN line naming the repacked type, the card and its first tensor, and under a tensor split every lane that repacks must show up.
@@ -587,6 +598,11 @@ void ggml_cuda_repack_async_release(int device) {
                 CUDA_CHECK(cudaEventSynchronize(u.ev));
                 u.ev_live = false;
             }
+            dev_staging & d = s_stage[device][k];
+            if (d.ev_live) {
+                CUDA_CHECK(cudaEventSynchronize(d.ev));
+                d.ev_live = false;
+            }
         }
     }
     if (s_async[device].scratch == nullptr) {
@@ -638,19 +654,7 @@ static void ggml_backend_cuda_repack_buffer_set_tensor(
         // slots per device, event-guarded, so the next tensor's segments never
         // overwrite an upload still in flight. (Streaming individual segments
         // there instead measured 207 s - the granularity matters, not the path.)
-        static std::mutex staging_mutex;
-        struct dev_staging {
-            uint8_t *    buf     = nullptr;   // pinned
-            size_t       cap     = 0;
-            const void * key     = nullptr;
-            size_t       filled  = 0;
-            cudaEvent_t  ev      = nullptr;
-            bool         ev_live = false;
-        };
-        static dev_staging s_stage[GGML_CUDA_MAX_DEVICES][2];
-        static int         s_stage_turn[GGML_CUDA_MAX_DEVICES] = {};
-
-        std::lock_guard<std::mutex> lock(staging_mutex);
+        std::lock_guard<std::mutex> lock(s_upl_mutex);
         const int dev = ctx->device;
         dev_staging & d = s_stage[dev][s_stage_turn[dev]];
         if (d.key != tensor->data && d.key != nullptr) {

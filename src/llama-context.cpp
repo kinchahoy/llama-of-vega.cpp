@@ -1765,6 +1765,9 @@ void llama_context::set_nextn_layer_offset(int32_t offset) {
 }
 
 float * llama_context::set_embeddings_pre_norm_accum(int32_t n_tokens_cap) {
+    if (buf_pre_norm_accum != nullptr) {
+        synchronize();
+    }
     if (n_tokens_cap <= 0) {
         buf_pre_norm_accum.reset();
         embd_pre_norm_accum      = nullptr;
@@ -1811,6 +1814,9 @@ float * llama_context::get_embeddings_pre_norm_accum() {
 }
 
 float * llama_context::set_embeddings_layer_inp_accum(int32_t n_tokens_cap) {
+    if (buf_layer_inp_accum != nullptr) {
+        synchronize();
+    }
     buf_layer_inp_accum.reset();
     layer_inp_accum     = nullptr;
     layer_inp_accum_cap = 0;
@@ -1818,6 +1824,7 @@ float * llama_context::set_embeddings_layer_inp_accum(int32_t n_tokens_cap) {
     layer_inp_accum_idx.assign(cparams.embeddings_layer_inp.size(), -1);
     layer_inp_accum_row_epoch.clear();
     layer_inp_accum_epoch = 0;
+    tap_readback_waits.clear();
     layer_inp_accum_events_free();
 
     if (n_tokens_cap <= 0) {

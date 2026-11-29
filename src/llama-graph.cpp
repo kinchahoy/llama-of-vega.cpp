@@ -1567,8 +1567,10 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
     res &= self_rel_pos_swa->ne[1] == params.ubatch.n_tokens;
 
     if (banded) {
-        res &= attn_ctx->get_base()->get_n_kv_pos_contiguous() == n_kv_banded[0];
-        res &= attn_ctx->get_swa()->get_n_kv_pos_contiguous()  == n_kv_banded[1];
+        uint32_t q0_base = 0;
+        uint32_t q0_swa  = 0;
+        res &= attn_ctx->get_base()->get_n_kv_pos_contiguous(&q0_base) == n_kv_banded[0] && q0_base == q0_banded[0];
+        res &= attn_ctx->get_swa()->get_n_kv_pos_contiguous(&q0_swa)   == n_kv_banded[1] && q0_swa  == q0_banded[1];
     }
 
     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();

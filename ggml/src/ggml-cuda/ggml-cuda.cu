@@ -3665,8 +3665,10 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
     // gpt-oss-120b's 2880-column experts produce 1530 B rows (1530 % 4 = 2). Workaround:
     // gather the strided source into a pinned scratch and dispatch a single 1D
     // hipMemcpyAsync. CUDA path unchanged.
-    if ((size & 3) != 0) {
+    if ((size & 3) != 0 && stride_tensor == size) {
         const size_t total = size * n_copies;
+        // Wait for any prior DMA still reading the scratch before freeing or overwriting it.
+        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
         if (cuda_ctx->hip_set2d_scratch_cap < total) {
             if (cuda_ctx->hip_set2d_scratch_ptr) {
                 CUDA_CHECK(cudaFreeHost(cuda_ctx->hip_set2d_scratch_ptr));
@@ -3674,8 +3676,6 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
             CUDA_CHECK(cudaMallocHost(&cuda_ctx->hip_set2d_scratch_ptr, total));
             cuda_ctx->hip_set2d_scratch_cap = total;
         }
-        // Wait for any prior DMA still reading the scratch before overwriting it.
-        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
         char *       tmp = (char *) cuda_ctx->hip_set2d_scratch_ptr;
         const char * src = (const char *) data;
         for (size_t r = 0; r < n_copies; r++) {
@@ -3738,11 +3738,8 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
     }
 
     if (copy_from_host) {
-#if defined(GGML_USE_HIP)
-        CUDA_CHECK(cudaMemcpy(dst->data, src->data, ggml_nbytes(dst), cudaMemcpyHostToDevice));
-#else
+        ggml_cuda_set_device(cuda_ctx_dst->device);
         CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(dst), cudaMemcpyHostToDevice, cuda_ctx_dst->stream()));
-#endif // defined(GGML_USE_HIP)
     } else if (backend_src != backend_dst) {
         // copy on src stream
         // compare the backing physical devices: distinct virtual devices may share one physical GPU,
@@ -4762,6 +4759,40 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         }
     }
 
+    // scale_out*sigmoid(scale_in*post) or scale_out*sigmoid(post) feeding hc_post->src[2] (qwen4exp hc_combine)
+    std::initializer_list<enum ggml_op> hc_post_gate4_ops = { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+    if (is_equal(hc_post_gate4_ops, ops) && ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 3 })) {
+        const ggml_tensor * scale_in  = cgraph->nodes[node_idx];
+        const ggml_tensor * sigmoid   = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * scale_out = cgraph->nodes[node_idx + 2];
+
+        if (ggml_check_edges(cgraph, node_idx, {{1, 0, 0}, {2, 0, 1}, {3, 2, 2}}) &&
+            ggml_get_unary_op(sigmoid) == GGML_UNARY_OP_SIGMOID &&
+            ggml_get_op_params_f32(scale_in, 1) == 0.0f && ggml_get_op_params_f32(scale_out, 1) == 0.0f &&
+            scale_in->src[0]->type == GGML_TYPE_F32 && scale_out->type == GGML_TYPE_F32 &&
+            ggml_are_same_shape(scale_in->src[0], scale_out)) {
+            int out_nodes[] = { node_idx + 3 };
+            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
+        }
+        return false;
+    }
+
+    std::initializer_list<enum ggml_op> hc_post_gate3_ops = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+    if (is_equal(hc_post_gate3_ops, ops) && ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 2 })) {
+        const ggml_tensor * sigmoid   = cgraph->nodes[node_idx];
+        const ggml_tensor * scale_out = cgraph->nodes[node_idx + 1];
+
+        if (ggml_check_edges(cgraph, node_idx, {{1, 0, 0}, {2, 2, 1}}) &&
+            ggml_get_unary_op(sigmoid) == GGML_UNARY_OP_SIGMOID &&
+            ggml_get_op_params_f32(scale_out, 1) == 0.0f &&
+            sigmoid->src[0]->type == GGML_TYPE_F32 && scale_out->type == GGML_TYPE_F32 &&
+            ggml_are_same_shape(sigmoid->src[0], scale_out)) {
+            int out_nodes[] = { node_idx + 2 };
+            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
+        }
+        return false;
+    }
+
     if (!ggml_can_fuse(cgraph, node_idx, ops)) {
         return false;
     }
@@ -4978,7 +5009,8 @@ static block_q8_1 * ggml_cuda_q8_1_producer_target(ggml_backend_cuda_context & c
     bool has_consumer = false;
     for (int j = out_idx + 1; j < cgraph->n_nodes && !has_consumer; j++) {
         const ggml_tensor * n = cgraph->nodes[j];
-        has_consumer = n->op == GGML_OP_MUL_MAT && n->src[1] == out && ggml_is_quantized(n->src[0]->type);
+        has_consumer = (n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_MUL_MAT_ID) &&
+            n->src[1] == out && ggml_is_quantized(n->src[0]->type);
     }
     if (!has_consumer) {
         return nullptr;
@@ -5884,6 +5916,16 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SQR }, { GGML_UNARY_OP_RELU })) {
         ggml_cuda_op_relu_sqr(*cuda_ctx, node, cgraph->nodes[i + 1]);
         return 1;
+    }
+
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
+        ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 3], node, cgraph->nodes[i + 2]);
+        return 3;
+    }
+
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
+        ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 2], nullptr, cgraph->nodes[i + 1]);
+        return 2;
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_TANH })) {

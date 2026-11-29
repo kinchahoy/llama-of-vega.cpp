@@ -1367,7 +1367,10 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     return result;
 }
 
-uint32_t llama_kv_cache::get_n_kv_pos_contiguous(const slot_info & sinfo, const llama_ubatch & ubatch) const {
+uint32_t llama_kv_cache::get_n_kv_pos_contiguous(const slot_info & sinfo, const llama_ubatch & ubatch, uint32_t * out_ring_q0_p1) const {
+    if (out_ring_q0_p1) {
+        *out_ring_q0_p1 = 0;
+    }
     if (sinfo.n_stream() != 1 || ubatch.n_seqs_unq != 1 || ubatch.n_tokens == 0 ||
         ubatch.pos == nullptr || ubatch.n_seq_id == nullptr ||
         ubatch.seq_id == nullptr || ubatch.seq_id[0] == nullptr) {
@@ -1385,16 +1388,19 @@ uint32_t llama_kv_cache::get_n_kv_pos_contiguous(const slot_info & sinfo, const 
     }
 
     const auto & cells = v_cells[stream];
+    const llama_pos pos_min = cells.seq_pos_min(seq_id);
     const llama_pos pos_max = cells.seq_pos_max(seq_id);
 
-    if (pos_max < 0 || pos_max >= (llama_pos) cells.size()) {
+    if (pos_min < 0 || pos_max < pos_min) {
         return 0;
     }
+    const uint64_t n_pos64 = (uint64_t) (pos_max - pos_min) + 1;
+    if (n_pos64 < ubatch.n_tokens || n_pos64 > cells.size()) {
+        return 0;
+    }
+    const uint32_t n_pos = (uint32_t) n_pos64;
 
     // the banded op aligns Q to the tail of K: the ubatch must be that monotonic tail, else dense bias
-    if ((uint32_t) pos_max + 1 < ubatch.n_tokens) {
-        return 0;
-    }
     const llama_pos pos_start = pos_max + 1 - ubatch.n_tokens;
     for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
         if (ubatch.pos[i] != pos_start + (llama_pos) i ||
@@ -1403,23 +1409,43 @@ uint32_t llama_kv_cache::get_n_kv_pos_contiguous(const slot_info & sinfo, const 
         }
     }
 
-    // the sequence must be one run of cells c0 + pos, pos = 0..pos_max; the cells before c0 hold other sequences
-    // (several slots in a unified cache) and are masked, so the distances stay cell differences
-    uint32_t c0 = 0;
-    while (c0 < cells.size() && (cells.is_empty(c0) || !cells.seq_has(c0, seq_id))) {
-        ++c0;
+    // locate cell c0 holding pos_min for seq_id
+    uint32_t c0 = cells.size();
+    for (uint32_t i = 0; i < cells.size(); ++i) {
+        if (!cells.is_empty(i) && cells.pos_get(i) == pos_min && cells.seq_has(i, seq_id)) {
+            c0 = i;
+            break;
+        }
     }
-    if ((uint64_t) c0 + pos_max + 1 > cells.size()) {
+    if (c0 == cells.size()) {
         return 0;
     }
-    for (llama_pos pos = 0; pos <= pos_max; ++pos) {
-        const uint32_t i = c0 + pos;
-        if (cells.is_empty(i) || cells.pos_get(i) != pos || !cells.seq_has(i, seq_id)) {
+
+    // Case 1: unwrapped contiguous run c0 .. c0 + n_pos - 1 (covers both pos_min == 0 and evicted SWA prefixes)
+    if ((uint64_t) c0 + n_pos <= cells.size()) {
+        for (uint32_t d = 0; d < n_pos; ++d) {
+            const uint32_t i = c0 + d;
+            if (cells.is_empty(i) || cells.pos_get(i) != pos_min + (llama_pos) d || !cells.seq_has(i, seq_id)) {
+                return 0;
+            }
+        }
+        return c0 + n_pos;
+    }
+
+    // Case 2: cyclic ring-wrapped SWA run (c0 + d) % R; requires caller to opt in via out_ring_q0_p1
+    if (out_ring_q0_p1 == nullptr) {
+        return 0;
+    }
+    const uint32_t R = cells.size();
+    for (uint32_t d = 0; d < n_pos; ++d) {
+        const uint32_t i = (c0 + d) % R;
+        if (cells.is_empty(i) || cells.pos_get(i) != pos_min + (llama_pos) d || !cells.seq_has(i, seq_id)) {
             return 0;
         }
     }
-
-    return c0 + pos_max + 1;
+    const uint32_t c_q0 = (uint32_t) (((uint64_t) c0 + (uint64_t) (pos_start - pos_min)) % R);
+    *out_ring_q0_p1 = c_q0 + 1;
+    return R;
 }
 
 bool llama_kv_cache::has_replicas() const {
@@ -3260,7 +3286,10 @@ uint32_t llama_kv_cache_context::get_n_kv() const {
     return n_kv;
 }
 
-uint32_t llama_kv_cache_context::get_n_kv_pos_contiguous() const {
+uint32_t llama_kv_cache_context::get_n_kv_pos_contiguous(uint32_t * out_ring_q0_p1) const {
+    if (out_ring_q0_p1) {
+        *out_ring_q0_p1 = 0;
+    }
     if (ubatches.empty() || sinfos.empty() || i_cur >= ubatches.size() || i_cur >= sinfos.size()) {
         // reserve the banded path; the dense fallback is unallocatable at large n_ctx
         if (kv != nullptr && lctx == nullptr && kv->get_n_stream() == 1) {
@@ -3269,8 +3298,15 @@ uint32_t llama_kv_cache_context::get_n_kv_pos_contiguous() const {
         return 0;
     }
 
-    const uint32_t result = kv->get_n_kv_pos_contiguous(sinfos[i_cur], ubatches[i_cur]);
-    return result <= (uint32_t) n_kv ? result : 0;
+    uint32_t q0_p1 = 0;
+    const uint32_t result = kv->get_n_kv_pos_contiguous(sinfos[i_cur], ubatches[i_cur], out_ring_q0_p1 ? &q0_p1 : nullptr);
+    if (result <= (uint32_t) n_kv) {
+        if (out_ring_q0_p1) {
+            *out_ring_q0_p1 = q0_p1;
+        }
+        return result;
+    }
+    return 0;
 }
 
 uint32_t llama_kv_cache_context::get_n_kv_rows() const {

@@ -632,8 +632,16 @@ static __global__ void mm_ids_tile_spec(
     }
 
     // Finally, at most one extra tile_spec between the seams per expert.
-    tile_spec[fastdiv(n_slots + tile_width.z - 1, tile_width) + expert]
-        = {expert, col_low, col_high, /*padding =*/ 0};
+    const int n_seams = fastdiv(n_slots + tile_width.z - 1, tile_width);
+    tile_spec[n_seams + expert] = {expert, col_low, col_high, /*padding =*/ 0};
+
+    // Out-of-slice expert IDs leave expert_bounds[n_experts] < n_slots; zero trailing seam slots.
+    if (expert == n_experts - 1) {
+        const int used_seams = fastdiv(expert_bounds[n_experts] + tile_width.z - 1, tile_width);
+        for (int s = used_seams; s < n_seams; ++s) {
+            tile_spec[s] = {0, 0, 0, 0};
+        }
+    }
 }
 
 #define MM_IDS_SWITCH(stmt)                     \

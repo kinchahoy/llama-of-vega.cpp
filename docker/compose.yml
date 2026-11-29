@@ -1,0 +1,48 @@
+name: llama-of-vega
+
+services:
+  llama-of-vega:
+    image: ${IMAGE_NAME:-llama-of-vega:gfx906}
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      target: ${DOCKER_TARGET:-runtime}
+      args:
+        THEROCK_VERSION: ${THEROCK_VERSION:-10.3.0a20261110}
+        THEROCK_INDEX_URL: ${THEROCK_INDEX_URL:-https://nightly.repo.amd.com/rocm/whl-next/}
+        BUILD_JOBS: ${BUILD_JOBS:-8}
+        GGML_HIP_RCCL: ${GGML_HIP_RCCL:-OFF}
+    container_name: ${CONTAINER_NAME:-llama-of-vega}
+    user: "${PUID:-1000}:${PGID:-1000}"
+    ports:
+      - "${LLAMA_PORT:-8080}:${LLAMA_PORT:-8080}"
+    environment:
+      LLAMA_PORT: "${LLAMA_PORT:-8080}"
+      LLAMA_MODELS_MAX: "${LLAMA_MODELS_MAX:-1}"
+      LLAMA_OFFLINE: "${LLAMA_OFFLINE:-0}"
+      LLAMA_MODELS_PRESET: "${LLAMA_MODELS_PRESET:-}"
+      LLAMA_EXTRA_ARGS: "${LLAMA_EXTRA_ARGS:-}"
+      HF_TOKEN: "${HF_TOKEN:-}"
+      HIP_VISIBLE_DEVICES: "${HIP_VISIBLE_DEVICES:-}"
+    volumes:
+      # Hugging Face and llama.cpp caches (writable by default so -hf downloads work)
+      - "${HF_CACHE:-~/.cache/huggingface}:/home/llama/.cache/huggingface"
+      - "${LLAMA_CACHE:-~/.cache/llama.cpp}:/home/llama/.cache/llama.cpp"
+      # Mount preset directory (not a single file) so atomic editor saves keep working
+      - "${PRESET_DIR:-../gfx906/server}:/etc/llama:ro"
+      # Optional: mount local GGUF directory (uncomment or set in compose.local.yml)
+      # - "${MODELS_DIR:-./models}:/models:ro"
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+    group_add:
+      - "${VIDEO_GID:-44}"
+      - "${RENDER_GID:-992}"
+    # Unlimited memlock ensures hipHostMalloc pinned memory works for host-staged AllReduce & repack uploads
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
