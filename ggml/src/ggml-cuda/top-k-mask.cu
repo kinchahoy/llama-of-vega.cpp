@@ -158,6 +158,40 @@ static __global__ void top_k_indices_kernel(
     __shared__ int warp_offsets[NW];
     __shared__ int row_count;
     __shared__ int chunk_count;
+    __shared__ int32_t s_pools[512];
+
+    const bool sort_pools = n_top <= 512;
+    if (sort_pools) {
+        // sort live pool ids ascending so flash_attn_tile gathers KV rows in HBM page order
+        for (int i = tid; i < 512; i += BLOCK) {
+            int32_t v = INT32_MAX;
+            if (i < n_top) {
+                const int32_t p = top_k_row[i * sk0];
+                if (p >= 0 && p < n_pick &&
+                        (!score || score[p * ss0 + i1 * ss1 + i2 * ss2 + i3 * ss3] > -INFINITY)) {
+                    v = p;
+                }
+            }
+            s_pools[i] = v;
+        }
+        __syncthreads();
+
+        for (int k = 2; k <= 512; k <<= 1) {
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                // map 256 threads to the 256 disjoint compare-exchange pairs
+                const int lo = (tid & ~(j - 1)) * 2 + (tid & (j - 1));
+                const int hi = lo + j;
+                const int32_t a = s_pools[lo];
+                const int32_t b = s_pools[hi];
+                const bool asc = (lo & k) == 0;
+                if ((asc && a > b) || (!asc && a < b)) {
+                    s_pools[lo] = b;
+                    s_pools[hi] = a;
+                }
+                __syncthreads();
+            }
+        }
+    }
 
     if (tid == 0) {
         row_count = 0;
@@ -175,11 +209,19 @@ static __global__ void top_k_indices_kernel(
         if (idx < n_pool_cells) {
             const int64_t j = idx / n_blk;
             const int64_t k = idx % n_blk;
-            const int32_t p = top_k_row[j * sk0];
-            if (p >= 0 && p < n_pick &&
-                    (!score || score[p * ss0 + i1 * ss1 + i2 * ss2 + i3 * ss3] > -INFINITY)) {
-                cell = blocks ? blocks[k * sb0 + p * sb1] : p;
-                live = (cell >= 0 && cell < n_kv);
+            if (sort_pools) {
+                const int32_t p = s_pools[j];
+                if (p != INT32_MAX) {
+                    cell = blocks ? blocks[k * sb0 + p * sb1] : p;
+                    live = (cell >= 0 && cell < n_kv);
+                }
+            } else {
+                const int32_t p = top_k_row[j * sk0];
+                if (p >= 0 && p < n_pick &&
+                        (!score || score[p * ss0 + i1 * ss1 + i2 * ss2 + i3 * ss3] > -INFINITY)) {
+                    cell = blocks ? blocks[k * sb0 + p * sb1] : p;
+                    live = (cell >= 0 && cell < n_kv);
+                }
             }
         } else if (idx < n_cand) {
             cell = extra[(idx - n_pool_cells) * se0 + i1 * se1 + i2 * se2 + i3 * se3];

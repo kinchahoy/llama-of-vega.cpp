@@ -943,7 +943,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         const bool use_direct_idx = cparams.flash_attn && cparams.fused_kv_rows && qsa_direct_idx &&
                 mctx_hyb->get_attn()->type_k() == GGML_TYPE_F16 &&
                 mctx_hyb->get_attn()->type_v() == GGML_TYPE_F16 &&
-                (n_tokens <= 8 || inp_kpool->n_kv >= 4 * inp_kpool->n_sel);
+                (n_tokens <= 8 ? inp_kpool->n_kv >= 4 * inp_kpool->n_sel : inp_kpool->n_kv >= 8 * inp_kpool->n_sel);
 
         if (use_direct_idx) {
             ggml_tensor * sel = ggml_top_k_indices(ctx0, inp_kpool->n_kv, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs);

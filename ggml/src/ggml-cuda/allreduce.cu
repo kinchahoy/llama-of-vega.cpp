@@ -330,7 +330,7 @@ struct ggml_cuda_ar_pipeline {
     size_t   copy_threshold;
     size_t   copy_chunk_bytes;
     size_t   bf16_threshold; // tensors >= this size (bytes) are reduced via FP32->BF16 round-trip; 0 disables
-    bool     ar_cap;         // cap small AR block count via dedicated buckets (GGML_CUDA_AR_CAP=0 disables)
+    bool     ar_cap;         // cap small AR block count via dedicated buckets (GGML_CUDA_AR_CAP=1 enables)
     uint64_t call_count;
 
     // Per-device resources.
@@ -468,7 +468,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     // ne).  Set GGML_CUDA_AR_BF16_THRESHOLD=0 to disable, or to a larger
     // byte threshold to opt out for small tensors.
     p->bf16_threshold   = ggml_cuda_ar_env_u64("GGML_CUDA_AR_BF16_THRESHOLD", 1);
-    p->ar_cap           = ggml_cuda_ar_env_u64("GGML_CUDA_AR_CAP", 1) != 0;
+    p->ar_cap           = ggml_cuda_ar_env_u64("GGML_CUDA_AR_CAP", 0) != 0;
     for (size_t i = 0; i < n_devices; ++i) {
         p->devices[i] = devices[i];
     }
