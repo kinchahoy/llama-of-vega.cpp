@@ -5566,6 +5566,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_ar_slab_mark") == 0) {
         return (void *) ggml_backend_cuda_ar_slab_mark;
     }
+    if (strcmp(name, "ggml_backend_argmax_val_f32_async") == 0) {
+        return (void *) ggml_cuda_argmax_val_f32_async;
+    }
     if (strcmp(name, "ggml_backend_token_capture_begin") == 0) {
         return (void *)ggml_backend_cuda_token_capture_begin;
     }

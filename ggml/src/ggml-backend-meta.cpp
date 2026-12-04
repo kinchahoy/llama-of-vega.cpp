@@ -340,9 +340,14 @@ static ggml_backend_dev_t ggml_backend_meta_reg_get_device(ggml_backend_reg_t, s
     return nullptr;
 }
 
+static bool ggml_backend_meta_argmax_rows(ggml_backend_t backend, const ggml_tensor * tensor, int32_t * out_ids);
+
 static void * ggml_backend_meta_reg_get_proc_address(ggml_backend_reg_t, const char * name) {
     if (strcmp(name, "ggml_backend_dev_get_extra_bufts") == 0) {
         return (void *) ggml_backend_meta_device_get_extra_bufts;
+    }
+    if (strcmp(name, "ggml_backend_meta_argmax_rows") == 0) {
+        return (void *) ggml_backend_meta_argmax_rows;
     }
     return nullptr;
 }
@@ -3169,6 +3174,91 @@ static void ggml_backend_meta_set_tensor_async(ggml_backend_t backend, ggml_tens
             GGML_ABORT("fatal error: meta set_tensor_async unhandled split axis %d", (int) split_state.axis);
         }
     }
+}
+
+static bool ggml_backend_meta_argmax_rows(ggml_backend_t backend, const ggml_tensor * tensor, int32_t * out_ids) {
+    if (!backend || !tensor || !out_ids || tensor->type != GGML_TYPE_F32 || !ggml_is_contiguous(tensor)) {
+        return false;
+    }
+    const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
+    if (split_state.axis != GGML_BACKEND_SPLIT_AXIS_0 || split_state.n_segments != 1 || split_state.nr[0] != 1) {
+        return false;
+    }
+
+    const int64_t nrows = ggml_nrows(tensor);
+    if (nrows <= 0) {
+        return true;
+    }
+
+    struct argmax_pair {
+        float   val;
+        int32_t idx;
+    };
+    using argmax_async_fn = bool (*)(ggml_backend_t, const ggml_tensor *, void *);
+
+    const size_t n_backends = ggml_backend_meta_n_backends(backend);
+    std::vector<argmax_async_fn> fns(n_backends, nullptr);
+    std::vector<int64_t> col_offs(n_backends, 0);
+    int64_t off = 0;
+    for (size_t j = 0; j < n_backends; ++j) {
+        ggml_backend_t sb = ggml_backend_meta_simple_backend(backend, j);
+        const ggml_tensor * st = ggml_backend_meta_buffer_simple_tensor(tensor, j);
+        col_offs[j] = off;
+        off += st->ne[0];
+        if (st->ne[0] == 0) {
+            continue;
+        }
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(sb));
+        fns[j] = (argmax_async_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_argmax_val_f32_async");
+        if (!fns[j]) {
+            return false;
+        }
+    }
+
+    std::vector<argmax_pair> host_pairs(n_backends * (size_t) nrows);
+    for (size_t j = 0; j < n_backends; ++j) {
+        const ggml_tensor * st = ggml_backend_meta_buffer_simple_tensor(tensor, j);
+        if (st->ne[0] == 0) {
+            continue;
+        }
+        ggml_backend_t sb = ggml_backend_meta_simple_backend(backend, j);
+        if (!fns[j](sb, st, host_pairs.data() + j * (size_t) nrows)) {
+            return false;
+        }
+    }
+
+    for (size_t j = 0; j < n_backends; ++j) {
+        const ggml_tensor * st = ggml_backend_meta_buffer_simple_tensor(tensor, j);
+        if (st->ne[0] == 0) {
+            continue;
+        }
+        ggml_backend_synchronize(ggml_backend_meta_simple_backend(backend, j));
+    }
+
+    for (int64_t r = 0; r < nrows; ++r) {
+        float   best_val = -INFINITY;
+        int32_t best_id  = 0;
+        bool    have_val = false;
+        for (size_t j = 0; j < n_backends; ++j) {
+            const ggml_tensor * st = ggml_backend_meta_buffer_simple_tensor(tensor, j);
+            if (st->ne[0] == 0) {
+                continue;
+            }
+            const argmax_pair p = host_pairs[j * (size_t) nrows + (size_t) r];
+            if (p.idx < 0) {
+                continue;
+            }
+            const int32_t gid = (int32_t) (col_offs[j] + p.idx);
+            if (!have_val || p.val > best_val || (p.val == best_val && gid < best_id)) {
+                best_val = p.val;
+                best_id  = gid;
+                have_val = true;
+            }
+        }
+        out_ids[r] = best_id;
+    }
+
+    return true;
 }
 
 static void ggml_backend_meta_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {

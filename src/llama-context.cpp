@@ -1983,14 +1983,35 @@ bool llama_context::get_causal_attn() const {
     return cparams.causal_attn;
 }
 
+static bool tp_shard_logits_enabled() {
+    static const bool on = []() {
+        const char * env = getenv("LLAMA_TP_SHARD_LOGITS");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return on;
+}
+
 bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
-    if (!sampler && sampling.samplers.count(seq_id) == 0) {
+    if (!sampler && sampling.samplers.count(seq_id) == 0 && sampling.tp_greedy_seqs.count(seq_id) == 0) {
         return true;
     }
 
     LLAMA_LOG_DEBUG("%s: seq_id = %d, sampler = %p\n", __func__, (int) seq_id, (void *) sampler);
 
-    if (sampler && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+    if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        if (!sampler) {
+            sampling.samplers.erase(seq_id);
+            sampling.tp_greedy_seqs.erase(seq_id);
+            return true;
+        }
+        if (tp_shard_logits_enabled() && llama_sampler_is_pure_greedy(sampler)) {
+            if (sampling.samplers.count(seq_id) > 0) {
+                sched_need_reserve = true;
+            }
+            sampling.samplers.erase(seq_id);
+            sampling.tp_greedy_seqs.insert(seq_id);
+            return true;
+        }
         static bool warned = false;
         if (!warned) {
             LLAMA_LOG_WARN("%s: backend sampling not supported with SPLIT_MODE_TENSOR; using CPU\n", __func__);
@@ -2000,6 +2021,7 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
             sched_need_reserve = true;
         }
         sampling.samplers.erase(seq_id);
+        sampling.tp_greedy_seqs.erase(seq_id);
         return false;
     }
 
@@ -2438,7 +2460,10 @@ static void copy_tensor_async_rows(
     }
 }
 
-static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_seq_id, llama_sampler *> & samplers) {
+static bool needs_raw_logits(
+        const llama_ubatch & ubatch,
+        const std::map<llama_seq_id, llama_sampler *> & samplers,
+        const std::set<llama_seq_id> & tp_greedy_seqs) {
     for (uint32_t i = 0; i < ubatch.n_tokens; i++) {
         if (!ubatch.output[i]) {
             continue;
@@ -2447,12 +2472,12 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
         // Check if the output token has at least one sequence without a backend sampler.
         for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
             llama_seq_id seq_id = ubatch.seq_id[i][j];
-            if (samplers.find(seq_id) == samplers.end()) {
+            if (samplers.find(seq_id) == samplers.end() && tp_greedy_seqs.find(seq_id) == tp_greedy_seqs.end()) {
                 return true;
             }
         }
     }
-    return false; // all sequences use backend sampling
+    return false; // all sequences use backend sampling or TP shard-local greedy
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
@@ -2771,15 +2796,29 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
 
-        // extract logits
-        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
-            ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
-            GGML_ASSERT(backend_res != nullptr);
-            GGML_ASSERT(logits.data != nullptr);
+        // extract logits (or run TP shard-local greedy argmax to skip full-vocab D2H copy)
+        if (t_logits && n_outputs > 0) {
+            bool tp_argmax_done = false;
+            if (!sampling.tp_greedy_seqs.empty() && sampling.samplers.empty() &&
+                    sampling.sampled.has_data() && !needs_raw_logits(ubatch, sampling.samplers, sampling.tp_greedy_seqs)) {
+                ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+                if (backend_res) {
+                    using meta_argmax_fn = bool (*)(ggml_backend_t, const ggml_tensor *, int32_t *);
+                    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_res));
+                    auto fn = reg ? (meta_argmax_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_meta_argmax_rows") : nullptr;
+                    if (fn) {
+                        GGML_ASSERT(n_outputs_prev + n_outputs <= (int64_t) sampling.sampled.size);
+                        tp_argmax_done = fn(backend_res, t_logits, sampling.sampled.data + n_outputs_prev);
+                    }
+                }
+            }
+            if (!tp_argmax_done && logits.data && (needs_raw_logits(ubatch, sampling.samplers, sampling.tp_greedy_seqs) || !sampling.tp_greedy_seqs.empty())) {
+                ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+                GGML_ASSERT(backend_res != nullptr);
+                GGML_ASSERT(logits.data != nullptr);
 
-            float * logits_out = logits.data + n_outputs_prev*n_vocab;
+                float * logits_out = logits.data + n_outputs_prev*n_vocab;
 
-            if (n_outputs) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
                 ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
@@ -3064,7 +3103,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs, bool sampled_ids, bool
         backend_token_count = (1 + n_vocab) * n_outputs_max;    // sampled + candidates
     }
 
-    if (sampled_ids && !has_sampling) {
+    const bool has_tp_greedy = !sampling.tp_greedy_seqs.empty();
+    if ((sampled_ids || has_tp_greedy) && !has_sampling) {
         backend_token_count = n_outputs_max;
         backend_float_count = sampled_probs ? n_vocab*n_outputs_max : 0;
     }
@@ -3168,7 +3208,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs, bool sampled_ids, bool
         sampling.probs = {nullptr, 0};
         sampling.probs_count.clear();
     }
-    if (has_sampling || sampled_ids) {
+    if (has_sampling || sampled_ids || has_tp_greedy) {
         sampling.sampled = {(llama_token *) (base + offset), (size_t)n_outputs_max};
         offset += sampling.sampled.size * sizeof(llama_token);
         std::fill_n(sampling.sampled.data, sampling.sampled.size, LLAMA_TOKEN_NULL);
