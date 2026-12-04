@@ -5518,6 +5518,7 @@ struct test_dsv4_hc_mix : public test_dsv4_hc {
     const int64_t n_lo;
     const int64_t n_tokens;
     const ggml_type type_w;
+    const bool merged; // inject rows at the end of w_down (Qwen4 down_inject)
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -5525,21 +5526,24 @@ struct test_dsv4_hc_mix : public test_dsv4_hc {
     }
 
     std::string vars() override {
-        return VARS_TO_STR4(n_embd, n_lo, n_tokens, type_w);
+        return VARS_TO_STR5(n_embd, n_lo, n_tokens, type_w, merged);
     }
 
-    test_dsv4_hc_mix(int64_t n_embd = 64, int64_t n_lo = 32, int64_t n_tokens = 1, ggml_type type_w = GGML_TYPE_F32)
-        : n_embd(n_embd), n_lo(n_lo), n_tokens(n_tokens), type_w(type_w) {}
+    test_dsv4_hc_mix(int64_t n_embd = 64, int64_t n_lo = 32, int64_t n_tokens = 1, ggml_type type_w = GGML_TYPE_F32, bool merged = false)
+        : n_embd(n_embd), n_lo(n_lo), n_tokens(n_tokens), type_w(type_w), merged(merged) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
         ggml_set_name(x, "x");
         ggml_tensor * w_norm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
         ggml_set_name(w_norm, "hc_norm");
-        ggml_tensor * w_down = ggml_new_tensor_2d(ctx, type_w, hc*n_embd, n_lo);
+        ggml_tensor * w_down = ggml_new_tensor_2d(ctx, type_w, hc*n_embd, n_lo + (merged ? hc : 0));
         ggml_set_name(w_down, "hc_down");
-        ggml_tensor * w_inject = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc*n_embd, hc);
-        ggml_set_name(w_inject, "hc_inject");
+        ggml_tensor * w_inject = nullptr;
+        if (!merged) {
+            w_inject = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc*n_embd, hc);
+            ggml_set_name(w_inject, "hc_inject");
+        }
         ggml_tensor * w_up = ggml_new_tensor_2d(ctx, type_w, n_lo, hc*n_embd);
         ggml_set_name(w_up, "hc_up");
 
@@ -12807,6 +12811,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t nt : {1, 2, 3, 4, 5, 8}) {
         test_cases.emplace_back(new test_dsv4_hc_mix(512, 64, nt));
         test_cases.emplace_back(new test_dsv4_hc_mix(2560, 320, nt, GGML_TYPE_Q8_0));
+        test_cases.emplace_back(new test_dsv4_hc_mix(2048, 256, nt, GGML_TYPE_Q8_0, true));
+        test_cases.emplace_back(new test_dsv4_hc_mix(512, 64, nt, GGML_TYPE_F32, true));
     }
     test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17, true));
     test_cases.emplace_back(new test_dsv4_hc_pre(4096, 4, 21, true));
@@ -16518,6 +16524,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // DSV4_HC_MIX: decode and MTP verify widths
     for (int64_t n_tokens : {1, 2, 4}) {
         test_cases.emplace_back(new test_dsv4_hc_mix(2560, 320, n_tokens, GGML_TYPE_Q8_0)); // Qwen4-Exp (Qwen3.8-Flash-Next)
+        test_cases.emplace_back(new test_dsv4_hc_mix(2048, 256, n_tokens, GGML_TYPE_Q8_0, true)); // Qwen4-35B-A3B
     }
 
     // Qwen3.8-Flash-Next pooled indexer prefill.

@@ -13067,7 +13067,8 @@ void ggml_compute_forward_dsv4_hc_mix(
     const ggml_tensor * w_inject = dst->src[3];
     const ggml_tensor * w_up     = dst->src[4];
 
-    GGML_ASSERT(x->type == GGML_TYPE_F32 && w_norm->type == GGML_TYPE_F32 && w_inject->type == GGML_TYPE_F32);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && w_norm->type == GGML_TYPE_F32);
+    GGML_ASSERT(w_inject == nullptr || w_inject->type == GGML_TYPE_F32);
     GGML_ASSERT(ggml_is_contiguous(x) && ggml_is_contiguous(w_norm));
     GGML_ASSERT(w_down->type == GGML_TYPE_F32 || w_down->type == GGML_TYPE_Q8_0);
     GGML_ASSERT(w_up->type == GGML_TYPE_F32 || w_up->type == GGML_TYPE_Q8_0);
@@ -13075,7 +13076,7 @@ void ggml_compute_forward_dsv4_hc_mix(
     const int64_t n_embd   = x->ne[0];
     const int64_t hc       = x->ne[1];
     const int64_t n_tokens = x->ne[2];
-    const int64_t n_lo     = w_down->ne[1];
+    const int64_t n_lo     = w_down->ne[1] - (w_inject ? 0 : hc);
     const int64_t hc_dim   = hc*n_embd;
 
     const float eps = ggml_get_op_params_f32(dst, 0);
@@ -13107,7 +13108,8 @@ void ggml_compute_forward_dsv4_hc_mix(
             lo[j] = s/(1.0f + expf(-s));
         }
         for (int64_t j = 0; j < hc; ++j) {
-            inj[j] = hc_mix_row_dot(w_inject, j, z.data(), hc_dim, n_embd, rinv.data())*(1.0f/(float) hc);
+            inj[j] = (w_inject ? hc_mix_row_dot(w_inject, j, z.data(), hc_dim, n_embd, rinv.data())
+                               : hc_mix_row_dot(w_down, n_lo + j, z.data(), hc_dim, n_embd, rinv.data()))*(1.0f/(float) hc);
         }
 
         float * out = (float *) dst->data + it*n_embd;

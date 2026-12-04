@@ -8,15 +8,16 @@ static  __global__ void im2col_kernel(
         const float * x, T * dst,
         int64_t IC, int64_t IW, int64_t IH, int64_t OH, int64_t OW, int64_t KW, int64_t KH,
         int64_t N, int64_t IC_IH_IW, int64_t IH_IW, int64_t N_OH, int64_t KH_KW, int64_t IC_KH_KW,
-        int s0, int s1, int p0, int p1, int d0, int d1) {
-    const int tid = threadIdx.x;
+        int s0, int s1, int p0, int p1, int d0, int d1, int threads_per_pos) {
+    // a block holds several output positions when IC*KH*KW is small
+    const int tid = threadIdx.x % threads_per_pos;
+    const int pos_per_block = blockDim.x / threads_per_pos;
 
     const int64_t total_channels = IC * KH * KW;
-    const int threads_per_pos = blockDim.x;
     const int64_t start_ch = tid;
     const int64_t stride_ch = threads_per_pos;
 
-    for (int64_t iow = blockIdx.x; iow < OW; iow += MAX_GRIDDIM_Y) {
+    for (int64_t iow = (int64_t) blockIdx.x * pos_per_block + threadIdx.x / threads_per_pos; iow < OW; iow += (int64_t) MAX_GRIDDIM_Y * pos_per_block) {
         for (int64_t iz = blockIdx.y; iz < N_OH; iz += MAX_GRIDDIM_Z) {
             const int64_t in = iz / OH;
             const int64_t ioh = iz - in * OH;
@@ -53,13 +54,15 @@ static void im2col_cuda(const float * x, T* dst,
     const int64_t IC_KH_KW = IC * KH * KW;
     const int64_t N_OH = N * OH;
     const int64_t KH_KW = KW*KH;
-    const int threads_per_block = MIN((int)IC_KH_KW, CUDA_IM2COL_BLOCK_SIZE);
-    dim3 block_nums(MIN(OW, MAX_GRIDDIM_Y), MIN(N_OH, MAX_GRIDDIM_Z));
+    const int threads_per_pos = MIN((int)IC_KH_KW, CUDA_IM2COL_BLOCK_SIZE);
+    const int pos_per_block = CUDA_IM2COL_BLOCK_SIZE / threads_per_pos;
+    const int64_t n_blocks_x = (OW + pos_per_block - 1) / pos_per_block;
+    dim3 block_nums(MIN(n_blocks_x, MAX_GRIDDIM_Y), MIN(N_OH, MAX_GRIDDIM_Z));
 
-    im2col_kernel<<<block_nums, threads_per_block, 0, stream>>>(
+    im2col_kernel<<<block_nums, threads_per_pos * pos_per_block, 0, stream>>>(
         x, dst, IC, IW, IH, OH, OW, KW, KH,
         N, IC_IH_IW, IH_IW, N_OH, KH_KW, IC_KH_KW,
-        s0, s1, p0, p1, d0, d1);
+        s0, s1, p0, p1, d0, d1, threads_per_pos);
 }
 
 static void im2col_cuda_f16(const float * x, half * dst,

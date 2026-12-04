@@ -7627,15 +7627,19 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             // ne[2] == 0 must stay accepted: a ubatch without outputs gives the last layer 0 tokens, and a CPU fallback under -sm tensor crashes
             const int ws = ggml_cuda_info().devices[dev_ctx->device].warp_size;
             const int64_t hc_dim = x->ne[0] * x->ne[1];
-            return x->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 && op->src[3]->type == GGML_TYPE_F32 &&
+            // no w_inject: the last 4 rows of w_down are the inject rows
+            const ggml_tensor * w_inject = op->src[3];
+            const int64_t n_lo = op->src[2]->ne[1] - (w_inject ? 0 : 4);
+            const bool ok_inject = w_inject == nullptr ||
+                (w_inject->type == GGML_TYPE_F32 && ggml_is_contiguous(w_inject) && w_inject->ne[0] == hc_dim && w_inject->ne[1] == 4);
+            return x->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 && ok_inject &&
                 op->type == GGML_TYPE_F32 && ok_w(op->src[2]) && ok_w(op->src[4]) &&
-                ggml_is_contiguous(x) && ggml_is_contiguous(op->src[1]) && ggml_is_contiguous(op->src[3]) &&
+                ggml_is_contiguous(x) && ggml_is_contiguous(op->src[1]) &&
                 x->ne[2] <= 8 && x->ne[1] == 4 &&
                 x->ne[0] > 0 && x->ne[0] % 512 == 0 && x->ne[0] % (8 * ws) == 0 && x->ne[0] <= 64 * ws &&
                 ggml_nelements(op->src[1]) == hc_dim &&
-                op->src[2]->ne[0] == hc_dim && op->src[2]->ne[1] > 0 && op->src[2]->ne[1] % 32 == 0 &&
-                op->src[3]->ne[0] == hc_dim && op->src[3]->ne[1] == 4 &&
-                op->src[4]->ne[0] == op->src[2]->ne[1] && op->src[4]->ne[1] == hc_dim && op->src[4]->ne[0] <= 512;
+                op->src[2]->ne[0] == hc_dim && n_lo > 0 && n_lo % 32 == 0 &&
+                op->src[4]->ne[0] == n_lo && op->src[4]->ne[1] == hc_dim && op->src[4]->ne[0] <= 512;
         }
         case GGML_OP_CLIP_ROWS:
             return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]) &&

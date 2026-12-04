@@ -1127,7 +1127,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
+static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1251,7 +1251,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
+static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6866,18 +6866,18 @@ struct ggml_tensor * ggml_dsv4_hc_mix(
         float                 eps) {
     GGML_ASSERT(x->type == GGML_TYPE_F32);
     GGML_ASSERT(w_norm->type == GGML_TYPE_F32);
-    GGML_ASSERT(w_inject->type == GGML_TYPE_F32);
+    GGML_ASSERT(w_inject == NULL || w_inject->type == GGML_TYPE_F32);
 
     const int64_t n_embd   = x->ne[0];
     const int64_t hc       = x->ne[1];
     const int64_t n_tokens = x->ne[2];
-    const int64_t n_lo     = w_down->ne[1];
+    const int64_t n_lo     = w_down->ne[1] - (w_inject ? 0 : hc);
 
     GGML_ASSERT(hc > 0 && n_lo > 0);
     GGML_ASSERT(x->ne[3] == 1);
     GGML_ASSERT(ggml_nelements(w_norm) == hc*n_embd);
     GGML_ASSERT(w_down->ne[0] == hc*n_embd);
-    GGML_ASSERT(w_inject->ne[0] == hc*n_embd && w_inject->ne[1] == hc);
+    GGML_ASSERT(w_inject == NULL || (w_inject->ne[0] == hc*n_embd && w_inject->ne[1] == hc));
     GGML_ASSERT(w_up->ne[0] == n_lo && w_up->ne[1] == hc*n_embd);
 
     struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (n_embd + hc)*n_tokens);

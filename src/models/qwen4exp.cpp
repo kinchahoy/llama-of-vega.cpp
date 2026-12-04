@@ -385,14 +385,18 @@ llama_model_qwen4exp::graph::build_hc_mix(
         const char * env = getenv("GGML_CUDA_HC_MIX_FUSED");
         return env == nullptr || atoi(env) != 0;
     }();
-    if (hc_mix_fused && cparams.fused_dsv4_hc_pre && il >= 0 && !w_down_inject && w_down && w_inject && hc == 4 && nt <= 8 &&
-            x->type == GGML_TYPE_F32 && w_norm->type == GGML_TYPE_F32 && w_inject->type == GGML_TYPE_F32 &&
-            (w_down->type == GGML_TYPE_F32 || w_down->type == GGML_TYPE_Q8_0) &&
+    // a merged down_inject weight goes in as w_down with no w_inject: its last hc rows are the inject rows
+    ggml_tensor * f_down   = w_down_inject ? w_down_inject : w_down;
+    ggml_tensor * f_inject = w_down_inject ? nullptr : w_inject;
+    const int64_t f_n_lo   = f_down ? f_down->ne[1] - (w_down_inject ? hc : 0) : 0;
+    if (hc_mix_fused && cparams.fused_dsv4_hc_pre && il >= 0 && f_down && (w_down_inject || w_inject) && hc == 4 && nt <= 8 &&
+            x->type == GGML_TYPE_F32 && w_norm->type == GGML_TYPE_F32 && (!f_inject || f_inject->type == GGML_TYPE_F32) &&
+            (f_down->type == GGML_TYPE_F32 || f_down->type == GGML_TYPE_Q8_0) &&
             (w_up->type == GGML_TYPE_F32 || w_up->type == GGML_TYPE_Q8_0) &&
-            ggml_is_contiguous(x) && ggml_is_contiguous(w_norm) && ggml_is_contiguous(w_down) &&
-            ggml_is_contiguous(w_inject) && ggml_is_contiguous(w_up) &&
-            n_embd % 512 == 0 && n_embd <= 4096 && w_down->ne[1] % 32 == 0 && w_down->ne[1] <= 512) {
-        ggml_tensor * out = ggml_dsv4_hc_mix(ctx0, x, w_norm, w_down, w_inject, w_up, hparams.f_norm_rms_eps);
+            ggml_is_contiguous(x) && ggml_is_contiguous(w_norm) && ggml_is_contiguous(f_down) &&
+            (!f_inject || ggml_is_contiguous(f_inject)) && ggml_is_contiguous(w_up) &&
+            n_embd % 512 == 0 && n_embd <= 4096 && f_n_lo > 0 && f_n_lo % 32 == 0 && f_n_lo <= 512) {
+        ggml_tensor * out = ggml_dsv4_hc_mix(ctx0, x, w_norm, f_down, f_inject, w_up, hparams.f_norm_rms_eps);
         ggml_tensor * mixed  = ggml_view_2d(ctx0, out, n_embd, nt, n_embd*sizeof(float), 0);
         ggml_tensor * inject = ggml_view_2d(ctx0, out, hc, nt, hc*sizeof(float), n_embd*nt*sizeof(float));
         cb(mixed, "hc_mixed", il);
@@ -535,7 +539,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     ggml_build_forward_expand(gf, res_hc);
 
     for (int il = 0; il < n_layer; ++il) {
-        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+        if (model.type != LLM_TYPE_35B_A3B && (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
             cb(res->t_layer_inp[il], "layer_inp", il);
             ggml_build_forward_expand(gf, res->t_layer_inp[il]);
@@ -553,6 +557,12 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 model.layers[il].hc_attn_down_inject,
                 il);
         ggml_tensor * cur = attn_mix.cur;
+
+        if (model.type == LLM_TYPE_35B_A3B && (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+            res->t_layer_inp[il] = cur;
+            cb(res->t_layer_inp[il], "layer_inp", il);
+            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+        }
 
         ggml_build_forward_expand(gf, cur);
 

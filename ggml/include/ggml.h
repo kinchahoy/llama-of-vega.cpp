@@ -2588,6 +2588,7 @@ extern "C" {
     //   xn = rms_norm(x, eps)*w_norm per stream
     //   [n_embd, n_tokens] block first: sum_h xn[h]*sigmoid(w_up*silu(w_down*xn/hc))[h]/hc
     //   then [hc, n_tokens]:            w_inject*xn/hc
+    //   w_inject may be NULL: then w_down is [hc*n_embd, n_lo + hc] and its last hc rows are the inject rows
     //
     GGML_API struct ggml_tensor * ggml_dsv4_hc_mix(
             struct ggml_context * ctx,
