@@ -18,6 +18,13 @@ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
                                      ggml_tensor *               mul_tensor,
                                      ggml_tensor *               add_tensor);
 
+void ggml_cuda_op_rms_norm_mul_gate(ggml_backend_cuda_context & ctx,
+                                    const ggml_tensor *         rms_norm,
+                                    const ggml_tensor *         w,
+                                    const ggml_tensor *         gate_in,
+                                    ggml_tensor *               dst,
+                                    bool                        is_silu);
+
 bool ggml_cuda_add_rms_norm_mul_supported(const ggml_tensor * add, const ggml_tensor * rms_norm, const ggml_tensor * mul);
 
 // Fused residual add, RMS norm and weight multiply. A non-null q also receives the Q8_1 rows of the result.
