@@ -294,8 +294,14 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                         ? std::min<llama_pos>((llama_pos) n_rs_seq, (llama_pos) valid_depth[seq_id] - 1)
                         : std::min<llama_pos>((llama_pos) n_rs_seq, (llama_pos) cell.rs_max);
                     if (!pending && rollback >= 1 && rollback <= max_rollback) {
-                        set_rs_idx(seq_id, (uint32_t) rollback);
-                        rs_target[seq_id] = target;
+                        if (rs_replay) {
+                            // the next ubatch replays only the kept pending tokens
+                            cell.rs_pend -= rollback;
+                            cell.rs_max = 0;
+                        } else {
+                            set_rs_idx(seq_id, (uint32_t) rollback);
+                            rs_target[seq_id] = target;
+                        }
                         cell.pos = target;
                         return true;
                     }
