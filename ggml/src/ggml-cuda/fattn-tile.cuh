@@ -675,7 +675,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
             }
 
             if (!oob_check || i_KQ < k_VKQ_sup) {
-                if (bias_indexed || ncols2 > 1 || mask) {
+                if (bias_indexed || ((!use_sparse && ncols2 > 1) || mask)) {
                     const int k = use_sparse ? KV_rows[k_VKQ_0 + i_KQ] : k_VKQ_0 + i_KQ;
                     __builtin_assume(k >= 0); // avoid sign extension and register spills on RDNA
                     const float m = __half2float(mask[int64_t(j)*stride_mask + k]);
@@ -1048,10 +1048,11 @@ static __global__ void flash_attn_tile(
     __syncthreads();
 
     // Main loop over KV cache:
-    // Sparse KV_max stores ne11 indices per list, followed by one count per list.
-    const int64_t list = use_sparse ? int64_t(sequence % ne33)*gridDim.x + blockIdx.x : 0;
-    const int * sparse_indices = use_sparse ? KV_max + list*ne11 : nullptr;
-    const int k_VKQ_max = use_sparse ? KV_max[int64_t(gridDim.x)*ne33*ne11 + list] :
+    // Sparse KV_max stores either [n_lists * ne11 indices | n_lists counts] (mask != nullptr)
+    // or interleaved [ne11 indices, count] per row with stride (ne11 + 1) (direct sparse, mask == nullptr).
+    const int64_t list = use_sparse ? int64_t(mask ? (sequence % ne33) : sequence)*gridDim.x + blockIdx.x : 0;
+    const int * sparse_indices = use_sparse ? (mask ? KV_max + list*ne11 : KV_max + list*(ne11 + 1)) : nullptr;
+    const int k_VKQ_max = use_sparse ? (mask ? KV_max[int64_t(gridDim.x)*ne33*ne11 + list] : sparse_indices[ne11]) :
         KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
     if (ncols2 == 1 || use_sparse) {
         // Branch with out-of-bounds checks.
@@ -1362,8 +1363,10 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_cuda_context & ctx, ggm
     const ggml_tensor * K    = dst->src[1];
     const ggml_tensor * mask = dst->src[3];
 
+    const bool direct_sparse = ggml_cuda_fattn_is_direct_sparse(dst);
+
     // with kv_rows the kernel iterates over the mask columns
-    const int64_t n_kv = dst->src[5] ? dst->src[5]->ne[0] : K->ne[1];
+    const int64_t n_kv = (dst->src[5] && !direct_sparse) ? dst->src[5]->ne[0] : K->ne[1];
 
     float max_bias = 0.0f;
     memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
@@ -1376,7 +1379,7 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_cuda_context & ctx, ggm
     const bool nvidia = GGML_CUDA_CC_IS_NVIDIA(ggml_cuda_info().devices[ggml_cuda_get_device()].cc);
     const int gqa_limit = nvidia && gqa_ratio <= 4 && DV <= 256 ? 16 : INT_MAX;
     // a mask with a head dimension is not shared by the Q heads of a K/V head
-    const bool use_gqa_opt = mask && mask->ne[2] == 1 && max_bias == 0.0f && Q->ne[1] <= gqa_limit && n_kv % FATTN_KQ_STRIDE == 0;
+    const bool use_gqa_opt = (direct_sparse || (mask && mask->ne[2] == 1 && n_kv % FATTN_KQ_STRIDE == 0)) && max_bias == 0.0f && Q->ne[1] <= gqa_limit;
 
     if constexpr (DKQ == 64 || DKQ == 128) {
         if (ggml_flash_attn_ext_bias_is_indexed(dst)) {
@@ -1484,7 +1487,7 @@ void ggml_cuda_flash_attn_ext_tile_case(ggml_backend_cuda_context & ctx, ggml_te
     }
 
     // kv_rows variants are separate kernels so the plain path keeps its register use
-    const bool use_kv_rows = dst->src[5] != nullptr;
+    const bool use_kv_rows = dst->src[5] != nullptr && !ggml_cuda_fattn_is_direct_sparse(dst);
 
     if (logit_softcap == 0.0f) {
         constexpr bool use_logit_softcap = false;

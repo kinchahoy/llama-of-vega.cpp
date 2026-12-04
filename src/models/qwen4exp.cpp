@@ -936,6 +936,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     if (cparams.fused_top_k_mask) {
         GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
 
+        static const bool qsa_direct_idx = []() {
+            const char * env = getenv("GGML_CUDA_QSA_DIRECT_IDX");
+            return env == nullptr || atoi(env) != 0;
+        }();
+        const bool use_direct_idx = cparams.flash_attn && cparams.fused_kv_rows && qsa_direct_idx &&
+                mctx_hyb->get_attn()->type_k() == GGML_TYPE_F16 &&
+                mctx_hyb->get_attn()->type_v() == GGML_TYPE_F16 &&
+                (n_tokens <= 8 || inp_kpool->n_kv >= 4 * inp_kpool->n_sel);
+
+        if (use_direct_idx) {
+            ggml_tensor * sel = ggml_top_k_indices(ctx0, inp_kpool->n_kv, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs);
+            res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
+            cb(sel, "indexer_sel", il);
+            return sel;
+        }
+
         ggml_tensor * keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, inp_kpool->n_kv), 0.0f);
         ggml_tensor * sel  = ggml_top_k_mask(ctx0, keep, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_kv, n_tokens]
         res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
@@ -1042,11 +1058,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
 
     // the selection replaces the kq_mask: split it into the streams of the K view
     const int64_t n_stream = k->ne[3];
-    GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
-    sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
-    cb(sel, "kq_mask_qsa", il);
-
-    ggml_tensor * cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
+    ggml_tensor * cur = nullptr;
+    if (sel->type == GGML_TYPE_I32) {
+        GGML_ASSERT(sel->ne[0] == n_sel + 1 && sel->ne[1] % n_stream == 0);
+        sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
+        cb(sel, "kq_idx_qsa", il);
+        cur = build_attn_mha(q, k, v, nullptr, sel, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
+    } else {
+        GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
+        sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
+        cb(sel, "kq_mask_qsa", il);
+        cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
+    }
     cb(cur, "kqv_out", il);
 
     // the rotation is its own inverse, so undo it on the value side of the output

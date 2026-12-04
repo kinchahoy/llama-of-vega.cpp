@@ -5552,12 +5552,20 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
     // TODO: check if vT can be multiplied by (k*qT)
 
     if (kv_rows) {
-        // k and v are shared by all q slices, kv_rows picks the rows of each slice
-        GGML_ASSERT(mask && mask->ne[0] == kv_rows->ne[0]);
         GGML_ASSERT(kv_rows->type == GGML_TYPE_I32 && ggml_is_contiguous(kv_rows));
-        GGML_ASSERT(kv_rows->ne[1] == q->ne[3] && kv_rows->ne[2] == 1 && kv_rows->ne[3] == 1);
-        GGML_ASSERT(k->ne[3] == 1);
-        GGML_ASSERT(v->ne[3] == 1);
+        if (mask) {
+            // k and v are shared by all q slices, kv_rows picks the rows of each slice
+            GGML_ASSERT(mask->ne[0] == kv_rows->ne[0]);
+            GGML_ASSERT(kv_rows->ne[1] == q->ne[3] && kv_rows->ne[2] == 1 && kv_rows->ne[3] == 1);
+            GGML_ASSERT(k->ne[3] == 1);
+            GGML_ASSERT(v->ne[3] == 1);
+        } else {
+            // direct per-query sparse index lists: [n_sel + 1, n_q, 1, n_stream]
+            GGML_ASSERT(kv_rows->ne[0] >= 2);
+            GGML_ASSERT(kv_rows->ne[1] >= q->ne[1] && kv_rows->ne[2] == 1 && kv_rows->ne[3] == q->ne[3]);
+            GGML_ASSERT(q->ne[3] == k->ne[3]);
+            GGML_ASSERT(q->ne[3] == v->ne[3]);
+        }
     } else {
         GGML_ASSERT(q->ne[3] == k->ne[3]);
         GGML_ASSERT(q->ne[3] == v->ne[3]);
@@ -7091,6 +7099,46 @@ struct ggml_tensor * ggml_top_k_mask(
     result->src[2] = score;
     result->src[3] = blocks;
     result->src[4] = extra;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_top_k_indices(
+        struct ggml_context * ctx,
+        int64_t               n_kv,
+        struct ggml_tensor  * top_k,
+        struct ggml_tensor  * score,
+        struct ggml_tensor  * blocks,
+        struct ggml_tensor  * extra) {
+    GGML_ASSERT(n_kv >= 0 && n_kv <= INT32_MAX);
+    GGML_ASSERT(top_k->type == GGML_TYPE_I32);
+
+    if (score) {
+        GGML_ASSERT(score->type == GGML_TYPE_F32);
+        GGML_ASSERT(score->ne[1] == top_k->ne[1] && score->ne[2] == top_k->ne[2] && score->ne[3] == top_k->ne[3]);
+    }
+    if (blocks) {
+        GGML_ASSERT(blocks->type == GGML_TYPE_I32);
+        GGML_ASSERT(blocks->ne[2] == 1 && blocks->ne[3] == 1);
+        GGML_ASSERT(!score || blocks->ne[1] == score->ne[0]);
+    }
+    if (extra) {
+        GGML_ASSERT(extra->type == GGML_TYPE_I32);
+        GGML_ASSERT(extra->ne[1] == top_k->ne[1] && extra->ne[2] == top_k->ne[2] && extra->ne[3] == top_k->ne[3]);
+    }
+
+    const int64_t n_blk   = blocks ? blocks->ne[0] : 1;
+    const int64_t n_extra = extra ? extra->ne[0] : 0;
+    const int64_t n_sel   = top_k->ne[0] * n_blk + n_extra;
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_sel + 1, top_k->ne[1], top_k->ne[2], top_k->ne[3]);
+    ggml_set_op_params_i32(result, 0, (int32_t) n_kv);
+
+    result->op     = GGML_OP_TOP_K_MASK;
+    result->src[0] = top_k;
+    result->src[1] = score;
+    result->src[2] = blocks;
+    result->src[3] = extra;
 
     return result;
 }

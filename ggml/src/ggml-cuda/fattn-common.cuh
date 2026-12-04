@@ -1308,6 +1308,16 @@ static __global__ void flash_attn_combine_results(
     dst[tid] = VKQ_denominator > 0.0f ? VKQ_numerator / VKQ_denominator : 0.0f;
 }
 
+static inline bool ggml_cuda_fattn_is_direct_sparse(const ggml_tensor * dst) {
+    const ggml_tensor * Q       = dst->src[0];
+    const ggml_tensor * mask    = dst->src[3];
+    const ggml_tensor * kv_rows = dst->src[5];
+    const int32_t       n_kv_max = ggml_get_op_params_i32(dst, 4);
+    return mask == nullptr && kv_rows != nullptr && n_kv_max > 0 &&
+           kv_rows->ne[0] == n_kv_max + 1 && kv_rows->ne[1] >= Q->ne[1] &&
+           kv_rows->ne[2] == 1 && kv_rows->ne[3] == Q->ne[3];
+}
+
 template <int DV, int ncols1, int ncols2, typename T_K_stride, typename T_V_stride>
 void launch_fattn(
     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel,
@@ -1332,9 +1342,11 @@ void launch_fattn(
     const ggml_tensor * bias      = bias_indexed ? dst->src[6] : nullptr;
     const ggml_tensor * bias_idxs = bias_indexed ? dst->src[7] : nullptr;
 
+    const bool direct_sparse = ggml_cuda_fattn_is_direct_sparse(dst);
+
     // with kv_rows the kernel iterates over the mask columns and reads K/V rows through kv_rows
-    const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : K->ne[1];
-    GGML_ASSERT(!kv_rows || !use_sparse);
+    const int64_t n_kv_cols = (kv_rows && !direct_sparse) ? kv_rows->ne[0] : K->ne[1];
+    GGML_ASSERT(!kv_rows || !use_sparse || direct_sparse);
 
     ggml_tensor * KQV = dst;
 
@@ -1378,7 +1390,7 @@ void launch_fattn(
         half * K_f16 = (half *) f16_extra.K;
         if (ggml_is_contiguously_allocated(K)) {
             // with kv_rows the kernel reads only the listed rows and row 0 (for padding), so convert only those
-            const to_fp16_rows_cuda_t to_fp16_rows = kv_rows && nb12*bs == K->ne[0]*ts && nb11 == K->ne[2]*nb12 ?
+            const to_fp16_rows_cuda_t to_fp16_rows = kv_rows && !direct_sparse && nb12*bs == K->ne[0]*ts && nb11 == K->ne[2]*nb12 ?
                 ggml_get_to_fp16_rows_cuda(K->type) : nullptr;
             if (to_fp16_rows) {
                 to_fp16_rows(K_data, K_f16, K->ne[0]*K->ne[2], K->ne[1],
@@ -1419,7 +1431,7 @@ void launch_fattn(
             GGML_ASSERT(f16_extra.V != 0);
             half * V_f16 = (half *) f16_extra.V;
             if (ggml_is_contiguously_allocated(V)) {
-                const to_fp16_rows_cuda_t to_fp16_rows = kv_rows && nb22*bs == V->ne[0]*ts && nb21 == V->ne[2]*nb22 ?
+                const to_fp16_rows_cuda_t to_fp16_rows = kv_rows && !direct_sparse && nb22*bs == V->ne[0]*ts && nb21 == V->ne[2]*nb22 ?
                     ggml_get_to_fp16_rows_cuda(V->type) : nullptr;
                 if (to_fp16_rows) {
                     to_fp16_rows(V_data, V_f16, V->ne[0]*V->ne[2], V->ne[1],
@@ -1465,15 +1477,19 @@ void launch_fattn(
     // sparse: a query tile of ncols1 queries shares one index list, the union of the queries' visible columns
     int32_t n_kv_max = 0;
     if (use_sparse) {
-        GGML_ASSERT(mask != nullptr);
         const int32_t n_kv_max_query = ggml_get_op_params_i32(KQV, 4);
         GGML_ASSERT(n_kv_max_query > 0);
-        n_kv_max = std::min<int64_t>(K->ne[1], int64_t(ncols1)*n_kv_max_query);
+        if (direct_sparse) {
+            n_kv_max = n_kv_max_query;
+        } else {
+            GGML_ASSERT(mask != nullptr);
+            n_kv_max = std::min<int64_t>(K->ne[1], int64_t(ncols1)*n_kv_max_query);
 
-        const size_t n_lists = size_t(ntiles_x) * mask->ne[3];
+            const size_t n_lists = size_t(ntiles_x) * mask->ne[3];
 
-        KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists);
-        ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream);
+            KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists);
+            ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream);
+        }
     }
 
     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
@@ -1500,7 +1516,7 @@ void launch_fattn(
     }
 
     // K/V are shared by all slices when read through kv_rows
-    if (kv_rows) {
+    if (kv_rows && !direct_sparse) {
         nb13 = 0;
         nb23 = 0;
     }
@@ -1653,8 +1669,8 @@ void launch_fattn(
         (const char *) V_data,
         mask ? ((const half *) mask->data) : nullptr,
         sinks ? ((const float *) sinks->data) : nullptr,
-        KV_max.ptr,
-        rel ? (dst->src[4] ? (const int *) dst->src[4]->data : nullptr) : kv_rows ? (const int *) kv_rows->data : nullptr,
+        direct_sparse ? (const int *) kv_rows->data : KV_max.ptr,
+        rel ? (dst->src[4] ? (const int *) dst->src[4]->data : nullptr) : (kv_rows && !direct_sparse) ? (const int *) kv_rows->data : nullptr,
         !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
         scale, max_bias, m0, m1, n_head_log2, logit_softcap,
         Q->ne[0], ne01, Q->ne[2], Q->ne[3],

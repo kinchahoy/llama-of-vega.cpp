@@ -136,7 +136,12 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
 
     const ggml_tensor * Q    = dst->src[0];
     const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * V    = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
+
+    if (ggml_cuda_fattn_is_direct_sparse(dst)) {
+        return GGML_CUDA_CC_IS_GCN(cc) && K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16;
+    }
 
     const int n_kv_max = ggml_get_op_params_i32(dst, 4);
     const int64_t n_kv = K->ne[1];
@@ -659,8 +664,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_NONE;
     }
 
+    const bool direct_sparse = ggml_cuda_fattn_is_direct_sparse(dst);
+
     // with kv_rows the kernel iterates over the mask columns
-    const int64_t n_kv = kv_rows ? kv_rows->ne[0] : K->ne[1];
+    const int64_t n_kv = (kv_rows && !direct_sparse) ? kv_rows->ne[0] : K->ne[1];
 
     const int gqa_ratio = Q->ne[2] / K->ne[2];
     GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
@@ -671,7 +678,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // The effective batch size for the kernel can be increased by gqa_ratio.
     // The kernel versions without this optimization are also used for ALiBi, if there is no mask, if the mask has a head dimension,
     //     or if the KV cache is not padded,
-    bool gqa_opt_applies = gqa_ratio >= 2 && mask && mask->ne[2] == 1 && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0;
+    bool gqa_opt_applies = gqa_ratio >= 2 && max_bias == 0.0f &&
+        (direct_sparse || (mask && mask->ne[2] == 1 && n_kv % FATTN_KQ_STRIDE == 0));
     for (const ggml_tensor * t : {Q, K, V, mask}) {
         if (t == nullptr || ggml_is_quantized(t->type)) {
             continue;
@@ -768,6 +776,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     // kv_rows is read by the MMA kernel (NVIDIA) and by the tile kernel (AMD, F16 K/V only)
     if (kv_rows) {
+        if (direct_sparse) {
+            return GGML_CUDA_CC_IS_GCN(cc) && K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 ?
+                BEST_FATTN_KERNEL_TILE : BEST_FATTN_KERNEL_NONE;
+        }
         if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
             return turing_mma_available(cc) && mask && Q->ne[0] != 40 && Q->ne[0] != 72 ?
                 BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;

@@ -2676,6 +2676,16 @@ extern "C" {
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
 
+    // Compact live top-k and extra KV cell indices directly into I32 [n_sel + 1, ne1, ne2, ne3].
+    // Each row stores live cells in [0..count-1], -1 in [count..n_sel-1], and count at [n_sel].
+    GGML_API struct ggml_tensor * ggml_top_k_indices(
+            struct ggml_context * ctx,
+            int64_t               n_kv,
+            struct ggml_tensor  * top_k,
+            struct ggml_tensor  * score,
+            struct ggml_tensor  * blocks,
+            struct ggml_tensor  * extra);
+
     // custom operators
 
     typedef void (*ggml_custom1_op_t)(struct ggml_tensor * dst , const struct ggml_tensor * a, int ith, int nth, void * userdata);

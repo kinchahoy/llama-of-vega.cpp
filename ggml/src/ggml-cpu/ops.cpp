@@ -9112,7 +9112,10 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         const float * pq = (const float *) ((char *) q->data + (iq1*nbq1 + iq2*nbq2 + iq3*nbq3));
         q_to_vec_dot(pq, Q_q, DK);
 
-        const int32_t * rows = kv_rows ? (const int32_t *) ((const char *) kv_rows->data + iq3*kv_rows->nb[1]) : nullptr;
+        const bool direct_sparse = dst->src[3] == nullptr && kv_rows && kv_rows->ne[0] == ggml_get_op_params_i32(dst, 4) + 1;
+        const int32_t * rows = kv_rows ? (direct_sparse
+                ? (const int32_t *) ((const char *) kv_rows->data + iq1*kv_rows->nb[1] + iq3*kv_rows->nb[3])
+                : (const int32_t *) ((const char *) kv_rows->data + iq3*kv_rows->nb[1])) : nullptr;
 
         // bias rows of this query and head, queries of all streams are flattened
         const float   * bias_row = bias      ? (const float   *) ((const char *) bias->data      + (iq3*neq1 + iq1)*bias->nb[2] + iq2*bias->nb[1]) : nullptr;
@@ -9327,7 +9330,10 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
         const int iq1 = (ir - iq3*neq2*neq1 - iq2*neq1);
 
         // padding rows are masked, read row 0 for them
-        const int32_t * rows = kv_rows ? (const int32_t *) ((const char *) kv_rows->data + iq3*kv_rows->nb[1]) : nullptr;
+        const bool direct_sparse = dst->src[3] == nullptr && kv_rows && kv_rows->ne[0] == ggml_get_op_params_i32(dst, 4) + 1;
+        const int32_t * rows = kv_rows ? (direct_sparse
+                ? (const int32_t *) ((const char *) kv_rows->data + iq1*kv_rows->nb[1] + iq3*kv_rows->nb[3])
+                : (const int32_t *) ((const char *) kv_rows->data + iq3*kv_rows->nb[1])) : nullptr;
         auto kv_row = [rows](int64_t i) -> int64_t { return rows ? std::max<int32_t>(rows[i], 0) : i; };
 
         // Number of valid rows in this tile:
@@ -9665,7 +9671,8 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 
     // with kv_rows the loops run over the mask columns, the split KV path does not support it
     const ggml_tensor * kv_rows = dst->src[5];
-    const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : nek1;
+    const bool direct_sparse = dst->src[3] == nullptr && kv_rows && kv_rows->ne[0] == ggml_get_op_params_i32(dst, 4) + 1;
+    const int64_t n_kv_cols = kv_rows ? (direct_sparse ? kv_rows->ne[0] - 1 : kv_rows->ne[0]) : nek1;
 
     const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
     const bool use_split_kv_path = !use_ref && !kv_rows && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
@@ -9725,7 +9732,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         const int64_t dr = (nr + nchunk - 1) / nchunk;
 
         static constexpr int64_t Q_TILE_SZ  = ggml_fa_tile_config::Q;
-        bool use_tiled = !use_ref && dst->src[6] == nullptr &&
+        bool use_tiled = !use_ref && !direct_sparse && dst->src[6] == nullptr &&
                                (q->type == GGML_TYPE_F32 &&
                                 kv_is_f32_or_f16 &&
                                 k->type == v->type &&
@@ -11905,6 +11912,69 @@ void ggml_compute_forward_dsv4_hc_post(
 void ggml_compute_forward_top_k_mask(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
+    if (dst->type == GGML_TYPE_I32) {
+        const ggml_tensor * top_k  = dst->src[0];
+        const ggml_tensor * score  = dst->src[1];
+        const ggml_tensor * blocks = dst->src[2];
+        const ggml_tensor * extra  = dst->src[3];
+        const int64_t n_kv    = ggml_get_op_params_i32(dst, 0);
+        const int64_t ne1     = dst->ne[1];
+        const int64_t ne2     = dst->ne[2];
+        const int64_t n_rows  = ggml_nrows(dst);
+        const int64_t n_top   = top_k->ne[0];
+        const int64_t n_blk   = blocks ? blocks->ne[0] : 1;
+        const int64_t n_pick  = blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv;
+        const int64_t n_extra = extra ? extra->ne[0] : 0;
+        const int64_t n_sel   = dst->ne[0] - 1;
+
+        for (int64_t ir = params->ith; ir < n_rows; ir += params->nth) {
+            const int64_t i1 = ir % ne1;
+            const int64_t i2 = (ir / ne1) % ne2;
+            const int64_t i3 = ir / (ne1*ne2);
+            int32_t * dst_row = (int32_t *) ((char *) dst->data + i1*dst->nb[1] + i2*dst->nb[2] + i3*dst->nb[3]);
+            const char * top_k_row = (const char *) top_k->data + i1*top_k->nb[1] + i2*top_k->nb[2] + i3*top_k->nb[3];
+
+            int32_t count = 0;
+            for (int64_t j = 0; j < n_top; ++j) {
+                const int32_t p = *(const int32_t *) (top_k_row + j*top_k->nb[0]);
+                if (p < 0 || p >= n_pick) {
+                    continue;
+                }
+                if (score) {
+                    const float s = *(const float *) ((const char *) score->data
+                        + p*score->nb[0] + i1*score->nb[1] + i2*score->nb[2] + i3*score->nb[3]);
+                    if (!(s > -INFINITY)) {
+                        continue;
+                    }
+                }
+                if (!blocks) {
+                    if (p < n_kv && count < n_sel) {
+                        dst_row[count++] = p;
+                    }
+                    continue;
+                }
+                for (int64_t k = 0; k < n_blk; ++k) {
+                    const int32_t c = *(const int32_t *) ((const char *) blocks->data + k*blocks->nb[0] + p*blocks->nb[1]);
+                    if (c >= 0 && c < n_kv && count < n_sel) {
+                        dst_row[count++] = c;
+                    }
+                }
+            }
+            for (int64_t e = 0; e < n_extra; ++e) {
+                const int32_t c = *(const int32_t *) ((const char *) extra->data
+                    + e*extra->nb[0] + i1*extra->nb[1] + i2*extra->nb[2] + i3*extra->nb[3]);
+                if (c >= 0 && c < n_kv && count < n_sel) {
+                    dst_row[count++] = c;
+                }
+            }
+            for (int64_t i = count; i < n_sel; ++i) {
+                dst_row[i] = -1;
+            }
+            dst_row[n_sel] = count;
+        }
+        return;
+    }
+
     const ggml_tensor * mask   = dst->src[0];
     const ggml_tensor * top_k  = dst->src[1];
     const ggml_tensor * score  = dst->src[2];
