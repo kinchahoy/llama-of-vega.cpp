@@ -320,6 +320,7 @@ ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tenso
 }
 
 bool llama_model_inkling2::graph::use_banded(int il, bool swa) {
+    const auto * attn  = inp->get_attn();
     const auto * cache = swa ? attn->mctx->get_swa() : attn->mctx->get_base();
     const int64_t hd = hparams.n_embd_head_k(il);
     // quantized K/V are converted to F16 by the kernel
@@ -372,6 +373,7 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
     }();
 
     // banded FA needs a position-contiguous cache (or cyclic SWA ring); small ubatches stay dense for graph reuse
+    const auto * attn = inp->get_attn();
     inp->banded = banded_attn && cparams.flash_attn && n_tokens > n_tokens_banded_min;
     for (int i = 0; i < 2 && inp->banded; ++i) {
         inp->n_kv_banded[i] = (i ? attn->mctx->get_swa() : attn->mctx->get_base())->get_n_kv_pos_contiguous(&inp->q0_banded[i]);
@@ -475,6 +477,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         ggml_tensor * sinks = build_lora_mm(layer.attn_sink_proj, inputs[0]);
 
         if (use_banded(il, is_swa)) {
+            const auto * attn  = inp->get_attn();
             const auto * cache = is_swa ? attn->mctx->get_swa() : attn->mctx->get_base();
             auto * k_rot = is_swa ? attn->self_k_rot_swa[il] : attn->self_k_rot[il];
             auto * v_rot = is_swa ? attn->self_v_rot_swa[il] : attn->self_v_rot[il];
@@ -530,23 +533,21 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
                 cur = llama_mul_mat_hadamard(ctx0, cur, v_rot);
             }
         } else {
-            // project r on the bias table first, then gather by distance: only the gathered bias is n_kv x n_tokens x n_head
-            ggml_tensor * table = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
+            ggml_tensor * bias = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
 
             // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
-            table = ggml_sub(ctx0, table, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
-            table = ggml_cont(ctx0, ggml_permute(ctx0, table, 1, 0, 2, 3));
+            bias = ggml_sub(ctx0, bias, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
 
-            ggml_tensor * kq_b = ggml_get_rows(ctx0, table, rel_pos);
-            kq_b = ggml_reshape_4d(ctx0, kq_b, n_head, n_kv, n_tokens/n_stream, n_stream);
-            kq_b = ggml_cont(ctx0, ggml_permute(ctx0, kq_b, 2, 0, 1, 3));
-            cb(kq_b, "kq_b", il);
-
-            sinks = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_head), 0.0f);
+            // one zero tensor per head count for the whole graph
+            ggml_tensor *& zero = zero_sinks[n_head];
+            if (!zero) {
+                zero = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_head), 0.0f);
+            }
+            sinks = zero;
 
             cur = build_attn(inp,
-                    nullptr, nullptr, nullptr,
-                    Qcur, Kcur, Vcur, kq_b, sinks, 1.0f/sqrtf(n_embd_head), il);
+                    nullptr, nullptr,
+                    Qcur, Kcur, Vcur, bias, sinks, 1.0f/sqrtf(n_embd_head), il);
         }
 
         cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, inputs[0])));
@@ -600,7 +601,6 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vector<ggml_tensor *> & blocks) {
     cur = ggml_reshape_2d(ctx0, mix(blocks, cur, model.output_res_query), n_embd, n_tokens);
     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
-    res->t_layer_inp[n_layer] = cur;
 
     // DSpark target features: the last one is the final norm output of every token
     res->t_layer_inp[n_layer] = cur;

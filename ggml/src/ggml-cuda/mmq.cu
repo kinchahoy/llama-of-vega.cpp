@@ -342,15 +342,16 @@ void ggml_cuda_mul_mat_q(
             const int64_t iter_ne11 = std::min(chunk_ne11, ne11 - col);
 
             if (!src1_q8_1_hit) {
+                const char * src1_col = (const char *) src1->data + col*src1->nb[1];
                 if (use_native_fp4) {
                     static constexpr size_t align_float8 = 32;
                     const bool use_aligned_float8 = ggml_cuda_is_aligned(src1, align_float8);
                     static_assert(sizeof(block_fp4_mmq) == 4 * sizeof(block_q8_1));
-                    quantize_mmq_fp4_cuda(src1_d + col*qs11, nullptr, src1_q8_1_ptr, src1_scale.ptr,
+                    quantize_mmq_fp4_cuda(src1_col, src1->type, nullptr, src1_q8_1_ptr, src1_scale.ptr,
                                           src0->type, use_aligned_float8, ne10, qs11, qs12, qs13,
                                           ne10_padded, iter_ne11, ne12, ne13, stream);
                 } else {
-                    quantize_mmq_q8_1_cuda(src1_d + col*qs11, nullptr, src1_q8_1_ptr, src0->type,
+                    quantize_mmq_q8_1_cuda(src1_col, src1->type, nullptr, src1_q8_1_ptr, src0->type,
                                            ne10, qs11, qs12, qs13, ne10_padded,
                                            iter_ne11, ne12, ne13, stream);
                 }
@@ -469,7 +470,7 @@ void ggml_cuda_mul_mat_q(
         const int64_t iter_ne12 = std::min(chunk_ne12, ne12 - token);
         const int64_t iter_rows = iter_ne12*n_expert_used;
         const int32_t * ids_chunk = (const int32_t *) ids->data + token*ids_s1;
-        const float * src1_chunk = src1_d + token*src_s12;
+        const void * src1_chunk = (const char *) src1->data + token*src1->nb[2];
         float * dst_chunk = dst_d + token*s2;
 
         ggml_cuda_launch_mm_ids_helper(ctx.pool(), ids_chunk, ids_src1.get(), ids_dst.get(), tile_spec.get(),
@@ -481,19 +482,19 @@ void ggml_cuda_mul_mat_q(
             static constexpr size_t align_float8 = 32;
             const bool use_aligned_float8 = ggml_cuda_is_aligned(src1, align_float8);
             if (dedup_bcast) {
-                quantize_scatter_mmq_fp4_cuda(src1_chunk, ids_src1.get(), src1_q8_1.get(), src1_scale.ptr,
+                quantize_scatter_mmq_fp4_cuda(src1_chunk, src1->type, ids_src1.get(), src1_q8_1.get(), src1_scale.ptr,
                     src0->type, use_aligned_float8, ne10, src_s12, ne10_padded, iter_ne12,
                     iter_rows, n_expert_used, stream);
             } else {
-                quantize_mmq_fp4_cuda(src1_chunk, ids_src1.get(), src1_q8_1.get(), src1_scale.ptr,
+                quantize_mmq_fp4_cuda(src1_chunk, src1->type, ids_src1.get(), src1_q8_1.get(), src1_scale.ptr,
                     src0->type, use_aligned_float8, ne10, src_s11, src_s12, src_s13,
                     ne10_padded, iter_rows, 1, 1, stream);
             }
         } else if (dedup_bcast) {
-            quantize_scatter_mmq_q8_1_cuda(src1_chunk, ids_src1.get(), src1_q8_1.get(), src0->type,
+            quantize_scatter_mmq_q8_1_cuda(src1_chunk, src1->type, ids_src1.get(), src1_q8_1.get(), src0->type,
                 ne10, src_s12, ne10_padded, iter_ne12, iter_rows, n_expert_used, stream);
         } else {
-            quantize_mmq_q8_1_cuda(src1_chunk, ids_src1.get(), src1_q8_1.get(), src0->type,
+            quantize_mmq_q8_1_cuda(src1_chunk, src1->type, ids_src1.get(), src1_q8_1.get(), src0->type,
                 ne10, src_s11, src_s12, src_s13, ne10_padded, iter_rows, 1, 1, stream);
         }
         CUDA_CHECK(cudaGetLastError());

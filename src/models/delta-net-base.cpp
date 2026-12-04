@@ -350,35 +350,10 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
     cb(output, "attn_output", il);
     cb(new_state, "new_state", il);
 
-    const size_t row_size = hparams.n_embd_s() * ggml_element_size(ssm_states_all);
-
-    // op writes the last min(n_seq_tokens, K) snapshots; trailing slots are left unwritten
-    const int64_t n_written = std::min<int64_t>(n_seq_tokens, K);
-
-    // Produced snapshot rows are ordered j + n_seqs*s.
-    ggml_tensor * src = ggml_view_3d(ctx0, gdn_out,
-        D, n_seqs, n_written,
-        ggml_row_size(gdn_out->type, D),
-        ggml_row_size(gdn_out->type, state_size_per_snap),
-        ggml_row_size(gdn_out->type, attn_score_elems));
-
-    if (inp->s_write != nullptr) {
-        GGML_ASSERT(inp->n_snap == n_written);
-        static const bool fuse_store = []() { const char * e = getenv("GGML_K1_STATE_STORE"); return !e || atoi(e) != 0; }();
-        ggml_tensor * rows = ggml_reshape_2d(
-                ctx0, (fuse_store && ggml_is_contiguous(src)) ? src : ggml_cont(ctx0, src), D, n_seqs * n_written);
-        ggml_build_forward_expand(gf,
-                ggml_set_rows(ctx0, ssm_states_all, rows, inp->s_write));
-    } else {
-        // Plane-indexed fallback: rollback depth rs_max is bounded by n_written, so shifting
-        // older planes is dead work (and would copy rejected states after a rollback).
-        ggml_tensor * dst = ggml_view_3d(ctx0, ssm_states_all,
-                D, n_seqs, n_written,
-                ssm_states_all->nb[1],
-                (size_t) mem_size * row_size,
-                (size_t) kv_head * row_size);
-        ggml_build_forward_expand(gf, ggml_cpy(ctx0, src, dst));
-    }
+    ggml_build_forward_expand(gf,
+            ggml_cpy(ctx0, new_state,
+                ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1],
+                    kv_head * hparams.n_embd_s() * ggml_element_size(ssm_states_all))));
 
     return output;
 }

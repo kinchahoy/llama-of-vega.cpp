@@ -597,11 +597,11 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     // armed, build + store ONLY K/V (identical to the full path) and skip Q/attention/gate/wo/FFN/
     // output - removing the O(n^2) attention and the FFN that dominate the replay cost.
     if (cparams.mtp_prefill_kv_only && n_outputs == 0 && layer.wk != nullptr && layer.wv != nullptr) {
-        ggml_tensor * Kc = build_lora_mm(layer.wk, cur, layer.wk_s);
+        ggml_tensor * Kc = build_lora_mm(layer.wk, cur);
         Kc = ggml_reshape_3d(ctx0, Kc, n_embd_head, n_head_kv, n_tokens);
         Kc = build_norm(Kc, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il);
 
-        ggml_tensor * Vc = build_lora_mm(layer.wv, cur, layer.wv_s);
+        ggml_tensor * Vc = build_lora_mm(layer.wv, cur);
         Vc = ggml_reshape_3d(ctx0, Vc, n_embd_head, n_head_kv, n_tokens);
 
         Kc = build_rope(Kc, inp_pos, il);

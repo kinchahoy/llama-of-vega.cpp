@@ -34,19 +34,24 @@ llama_memory_recurrent::llama_memory_recurrent(
     size = mem_size;
     used = 0;
 
-    this->n_rs_seq = n_rs_seq;
+    this->n_rs_seq  = n_rs_seq;
+    this->rs_replay = rs_replay && n_rs_seq > 0;
 
-    switch (model.arch) {
-        case LLM_ARCH_QWEN3NEXT:
-        case LLM_ARCH_QWEN35:
-        case LLM_ARCH_QWEN35MOE:
-        case LLM_ARCH_QWEN4EXP:
-            // a forked seq can move to another cell; no multi-seq copy planner yet, so keep plane-indexed path
-            ring_enabled = n_rs_seq > 0 && n_seq_max == 1;
-            break;
-        default:
-            ring_enabled = false;
-            break;
+    if (!this->rs_replay) {
+        switch (model.arch) {
+            case LLM_ARCH_QWEN3NEXT:
+            case LLM_ARCH_QWEN35:
+            case LLM_ARCH_QWEN35MOE:
+            case LLM_ARCH_QWEN4EXP:
+                // a forked seq can move to another cell; no multi-seq copy planner yet, so keep plane-indexed path
+                ring_enabled = n_rs_seq > 0 && n_seq_max == 1;
+                break;
+            default:
+                ring_enabled = false;
+                break;
+        }
+    } else {
+        ring_enabled = false;
     }
 
     rs_idx.assign(n_seq_max, 0);

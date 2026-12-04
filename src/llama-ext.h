@@ -152,6 +152,8 @@ enum llama_decision_order {
 // The embeddings output has one value per entry: row i is the score of option i
 LLAMA_API bool llama_batch_ext_set_decision_order(struct llama_batch_ext * batch, int32_t idx, enum llama_decision_order order);
 
+LLAMA_API bool llama_batch_ext_set_pool_span(struct llama_batch_ext * batch, int32_t idx, int32_t span);
+
 // role of a span, read by a decision head (clef, vllm-decision2)
 // See https://github.com/ggml-org/llama.cpp/pull/29831 for details
 // An option belongs to the last question before it

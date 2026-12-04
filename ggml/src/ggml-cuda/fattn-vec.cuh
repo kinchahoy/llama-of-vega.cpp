@@ -16,7 +16,7 @@ static constexpr __device__ int ggml_cuda_fattn_vec_get_nthreads_device() {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wpass-failed"
 #endif // __clang__
-template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap> // D == head size
+template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool bias_indexed, bool use_kv_rows> // D == head size
 #ifdef GGML_USE_HIP
 __launch_bounds__(ggml_cuda_fattn_vec_get_nthreads_device(), 4) // more blocks per CU than 1-2: raises occupancy for decode
 #else
@@ -117,11 +117,7 @@ static __global__ void flash_attn_ext_vec(
     K += s13*sequence + s12*(head / gqa_ratio);
     V += s23*sequence + s22*(head / gqa_ratio);
 
-    const half * maskh  = mask ? (const half  *) (mask + nb33*(sequence % ne33) + nb32*(head % ne32) + nb31*ic0) : nullptr;
-    // Mask row stride in halves. Must come from nb31, not ne11: under the
-    // sequence-split fattn path ne11 is the KV SLICE length while the mask
-    // keeps its full-width rows. Identical to ne11 for contiguous masks.
-    const int s31 = nb31 / (int) sizeof(half);
+    const half * maskh  = mask ? mask + s33*(sequence % ne33) + s32*(head % ne32) + s31*ic0 : nullptr;
 
     const float slope = get_alibi_slope(max_bias, head, n_head_log2, m0, m1);
 
@@ -307,15 +303,17 @@ static __global__ void flash_attn_ext_vec(
 #pragma unroll
             for (int j = 0; j < ncols; ++j) {
                 float mask_value = 0.0f;
-                if (mask && (ncols == 1 || ic0 + j < int(ne01.z))) {
-                    mask_value = slope*__half2float(maskh[j*s31 + i_KQ]);
+                if constexpr (!bias_indexed) {
+                    if (mask && (ncols == 1 || ic0 + j < int(ne01.z))) {
+                        mask_value = slope*__half2float(maskh[j*s31 + i_KQ]);
+                    }
                 }
 
                 float sum;
-                if (mask_value == -INFINITY) {
+                if (!bias_indexed && mask_value == -INFINITY) {
                     sum = -INFINITY;
                 } else {
-                    sum = vec_dot_KQ(K + i_KQ*nb11, Q_reg[j], Q_i32[j], Q_ds[j]);
+                    sum = vec_dot_KQ(K_row, Q_reg[j], Q_i32[j], Q_ds[j]);
                     sum = warp_reduce_sum<nthreads_KQ>(sum);
 
                     if (use_logit_softcap) {
@@ -325,6 +323,7 @@ static __global__ void flash_attn_ext_vec(
                     sum += mask_value;
                 }
 
+                if constexpr (!bias_indexed) {
                     KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
                 }
 
@@ -338,7 +337,7 @@ static __global__ void flash_attn_ext_vec(
         for (int j = 0; j < ncols; ++j) {
             if constexpr (bias_indexed) {
                 const int k = k_VKQ_0 + tid;
-                const float m = head_bias.add(__half2float(maskh[j*ne11 + tid]), ic0 + j, k);
+                const float m = head_bias.add(maskh ? __half2float(maskh[j*s31 + tid]) : 0.0f, ic0 + j, k);
                 KQ_reg[j] += slope*m;
                 KQ_max_new[j] = fmaxf(KQ_max[j], KQ_reg[j] + FATTN_KQ_MAX_OFFSET);
             }

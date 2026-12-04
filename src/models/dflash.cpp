@@ -283,7 +283,7 @@ ggml_tensor * llama_model_dflash::build_inject_inp(llm_graph_context & g, const 
         return inp_target;
     }
 
-    ggml_tensor * inp_g = g.build_lora_mm(model.fc, inp_target, model.fc_s);
+    ggml_tensor * inp_g = g.build_lora_mm(model.fc, inp_target);
     return g.build_norm(inp_g, model.output_norm_enc, nullptr, LLM_NORM_RMS, -1);
 }
 
@@ -403,8 +403,8 @@ ggml_tensor * llama_model_dflash::graph_base::build_inject() {
             Vcur = build_lora_mm(layer.attn_v_ctx, context);
             k_norm = layer.attn_k_ctx_norm;
         } else {
-            Kcur = build_lora_mm(layer.wk, inp_g, layer.wk_s);
-            Vcur = shared_kv ? Kcur : build_lora_mm(layer.wv, inp_g, layer.wv_s);
+            Kcur = build_lora_mm(layer.wk, inp_g);
+            Vcur = shared_kv ? Kcur : build_lora_mm(layer.wv, inp_g);
         }
 
         Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);

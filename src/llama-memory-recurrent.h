@@ -82,6 +82,9 @@ public:
     // per-seq rollback index
     std::vector<uint32_t> rs_idx;
 
+    // deferred commit: keep one state plane plus the inputs of the last ubatch, replay the accepted part in the next ubatch
+    bool rs_replay = false;
+
     // Absolute position each pending rollback rewinds to.
     std::vector<llama_pos> rs_target;
 
@@ -215,6 +218,7 @@ public:
     uint32_t get_head() const;
     int32_t  get_rs_z() const;
     uint32_t get_size() const;
+    bool     get_rs_in_place() const; // every state of the ubatch is read from its own cell
     uint32_t get_n_planes() const;
     bool     uses_ring() const;
 
@@ -226,6 +230,10 @@ public:
     ggml_tensor * get_spgb_l(int32_t il) const;
 
     int32_t s_copy(int i) const;
+
+    bool     get_rs_replay() const;
+    bool     get_rs_snapshots() const; // rollback keeps per-seq snapshots: the states are never in place
+    uint32_t get_rs_rep(int i) const; // pending tokens replayed by ubatch seq i
 
     // Fill dst with physical rows ordered j + n_seqs*s, then advance each sequence ring.
     // Must run after s_copy() has consumed a pending rollback.

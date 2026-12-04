@@ -2743,7 +2743,7 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         }
     }
 
-    return ml.create_tensor(
+    ggml_tensor * t = ml.create_tensor(
         hparams, &pimpl->cpu_buft_list, buft_list_input, pimpl->dev_output.buft_list, buft_list_layer,
         tn, ne, flags);
 

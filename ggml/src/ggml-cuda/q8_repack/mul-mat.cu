@@ -92,7 +92,7 @@ void ggml_cuda_mul_mat_repacked(ggml_backend_cuda_context & ctx,
                             (const float *) src1->data, buf, ne10, s11, x_stride);
                     } else {
                         ggml_cuda_pool_alloc<block_q8_1> tmp(ctx.pool(), nblk);
-                        quantize_row_q8_1_cuda((const float *) src1->data, tmp.get(),
+                        quantize_row_q8_1_cuda((const float *) src1->data, GGML_TYPE_F32, tmp.get(),
                             ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
                         rp_q8_1_to_planar<<<(nblk + 255) / 256, 256, 0, stream>>>(tmp.get(), buf, x_stride, (int64_t) nblk);
                     }
@@ -219,7 +219,7 @@ void ggml_cuda_mul_mat_repacked(ggml_backend_cuda_context & ctx,
     const size_t   w_s2   = src0->ne[2] > 1 ? repack_gcn_nbytes(wtype, ne00, ne01) : 0;
     for (int64_t col = 0; col < ne11; col += chunk_ne11) {
         const int64_t iter_ne11 = std::min(chunk_ne11, ne11 - col);
-        quantize_mmq_q8_1_cuda((const float *) src1->data + col*s11, nullptr, src1_q8_1.get(),
+        quantize_mmq_q8_1_cuda((const float *) src1->data + col*s11, GGML_TYPE_F32, nullptr, src1_q8_1.get(),
             wtype, ne10, s11, s12, s13, ne10_padded, iter_ne11, ne12, ne13, stream);
 
         for (int64_t i3 = 0; i3 < ne13; i3++) {

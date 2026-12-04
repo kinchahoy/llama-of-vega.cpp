@@ -1264,7 +1264,7 @@ protected:
         context_pos.assign(context_slots, -1);
     }
 
-    void store_context_features(llama_seq_id seq_id, int32_t n_chunk) {
+    virtual void store_context_features(llama_seq_id seq_id, int32_t n_chunk) {
         if (!context_rows) {
             return;
         }
