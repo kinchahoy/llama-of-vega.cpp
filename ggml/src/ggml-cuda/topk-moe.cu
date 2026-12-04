@@ -366,7 +366,7 @@ __global__ void topk_moe_cuda(const float *         logits,
         }
 
         wt_sum = warp_reduce_sum<warp_size>(wt_sum);
-        wt_sum = fmaxf(wt_sum, clamp_val);
+        wt_sum = fmaxf(wt_sum, clamp_val) + config.norm_bias;
 
         for (int i = 0; i < experts_per_thread; i++) {
             output_weights[i] /= wt_sum;
@@ -531,7 +531,7 @@ __global__ void topk_moe_wave_cuda(const float *         logits,
 
     if (config.with_norm) {
         float wt_sum = warp_reduce_sum(out_w); // lanes past n_used hold 0
-        wt_sum = fmaxf(wt_sum, clamp_val);
+        wt_sum = fmaxf(wt_sum, clamp_val) + config.norm_bias;
         out_w /= wt_sum;
     }
 
