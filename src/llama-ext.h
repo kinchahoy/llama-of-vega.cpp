@@ -51,7 +51,7 @@ LLAMA_API quantize_state_impl * llama_quant_init(
         const llama_model * model,
         const llama_model_quantize_params * params);
 
-LLAMA_API void llama_quant_free(quantize_state_impl * qs);
+LLAMA_API void llama_quant_free(const quantize_state_impl * qs);
 
 // Descriptor for constructing a mock model for quantization testing.
 struct llama_quant_model_desc {
@@ -152,9 +152,25 @@ enum llama_decision_order {
 // The embeddings output has one value per entry: row i is the score of option i
 LLAMA_API bool llama_batch_ext_set_decision_order(struct llama_batch_ext * batch, int32_t idx, enum llama_decision_order order);
 
-// Questions packed after a shared state in one sequence, contexts without memory only
-// 0 (default) is the state, k > 0 the k-th question; full attention layers hide other questions from a question
-LLAMA_API bool llama_batch_ext_set_decision_group(struct llama_batch_ext * batch, int32_t idx, int32_t group);
+// role of a span, read by a decision head (clef, vllm-decision2)
+// See https://github.com/ggml-org/llama.cpp/pull/29831 for details
+// An option belongs to the last question before it
+enum llama_pool_span_type {
+    LLAMA_POOL_SPAN_TYPE_DEFAULT                  = 0, // pooled with the context pooling type
+    LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_NOUL   = 1, // text of a question
+    LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_CHOICE = 2,
+    LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_SCORE  = 3,
+    LLAMA_POOL_SPAN_TYPE_DECISION_OPTION          = 4, // text of an option
+};
+LLAMA_API bool llama_batch_ext_set_pool_span_type(struct llama_batch_ext * batch, int32_t span, enum llama_pool_span_type type);
+
+// result of a span of the last batch, nullptr if none
+// n_embd_out pooled values, or 1 score for an option span of a decision head
+LLAMA_API float * llama_get_embeddings_pool_span(struct llama_context * ctx, int32_t span);
+
+// entries packed after a shared prefix in one sequence, contexts without memory only
+// 0 (default) is seen by all, scope k > 0 is hidden from other scopes in full attn layers
+LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, int32_t idx, int32_t scope);
 
 // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
 LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);
