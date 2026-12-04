@@ -375,7 +375,6 @@ static __device__ __forceinline__ void dsv4_hc_mix_down_row(
         float * lo_out,
         const int64_t n_embd,
         const int64_t n_lo,
-        float (* red)[ggml_cuda_get_physical_warp_size()*(NT + 1)],
         float * sums) {
     constexpr int WS = ggml_cuda_get_physical_warp_size();
 
@@ -423,22 +422,12 @@ static __device__ __forceinline__ void dsv4_hc_mix_down_row(
         }
     }
 
-    // fixed order lane sum through LDS: lane t < NT adds column t of all lanes in lane order
 #pragma unroll
     for (int t = 0; t < NT; ++t) {
-        red[h][lane*(NT + 1) + t] = bin[t];
-    }
-#if defined(GGML_USE_HIP)
-    __syncthreads();
-#else
-    __syncwarp();
-#endif // defined(GGML_USE_HIP)
-    if (lane < NT) {
-        float c = 0.0f;
-        for (int l = 0; l < WS; ++l) {
-            c += red[h][l*(NT + 1) + lane];
+        const float c = warp_reduce_sum<WS>(bin[t]);
+        if (lane == 0) {
+            sums[h*NT + t] = c;
         }
-        sums[h*NT + lane] = c;
     }
     __syncthreads();
 
@@ -472,19 +461,17 @@ static __global__ void __launch_bounds__(DSV4_HC*ggml_cuda_get_physical_warp_siz
         float * lo_out,
         int64_t n_embd,
         int64_t n_lo) {
-    constexpr int WS = ggml_cuda_get_physical_warp_size();
-    __shared__ float red[DSV4_HC][WS*(NT + 1)];
     __shared__ float sums[DSV4_HC*NT];
 
     const int64_t row = blockIdx.x;
     if (row >= n_lo) {
         if constexpr (MERGED) {
-            dsv4_hc_mix_down_row<DOWN_MODE, NT, HS>(zf, zq, zd, rinv, w_down, row, row - n_lo, true, dst, lo_out, n_embd, n_lo, red, sums);
+            dsv4_hc_mix_down_row<DOWN_MODE, NT, HS>(zf, zq, zd, rinv, w_down, row, row - n_lo, true, dst, lo_out, n_embd, n_lo, sums);
         } else {
-            dsv4_hc_mix_down_row<HC_W_F32, NT, HS>(zf, zq, zd, rinv, w_inject, row - n_lo, row - n_lo, true, dst, lo_out, n_embd, n_lo, red, sums);
+            dsv4_hc_mix_down_row<HC_W_F32, NT, HS>(zf, zq, zd, rinv, w_inject, row - n_lo, row - n_lo, true, dst, lo_out, n_embd, n_lo, sums);
         }
     } else {
-        dsv4_hc_mix_down_row<DOWN_MODE, NT, HS>(zf, zq, zd, rinv, w_down, row, row, false, dst, lo_out, n_embd, n_lo, red, sums);
+        dsv4_hc_mix_down_row<DOWN_MODE, NT, HS>(zf, zq, zd, rinv, w_down, row, row, false, dst, lo_out, n_embd, n_lo, sums);
     }
 }
 
@@ -499,6 +486,7 @@ template <int MODE, int NT>
 static __global__ void __launch_bounds__(DSV4_HC_MIX_UP_BLK) dsv4_hc_mix_up_f32(
         const float * x,
         const float * w_norm,
+        const float * zf,
         const dsv4_hc_w w_up,
         const float * lo,
         const float * rinv,
@@ -593,9 +581,12 @@ static __global__ void __launch_bounds__(DSV4_HC_MIX_UP_BLK) dsv4_hc_mix_up_f32(
         }
 #pragma unroll
         for (int t = 0; t < NT; ++t) {
-            const float g  = warp_reduce_sum<16>(acc[t]);
-            const float xn = x[(int64_t) t*DSV4_HC*n_embd + h*n_embd + e]*rinv[t*DSV4_HC + h]*w_norm[h*n_embd + e];
-            sum[t] += xn*(1.0f/(1.0f + expf(-g)));
+            const float g = warp_reduce_sum<16>(acc[t]);
+            if (sub == 0) {
+                const int64_t idx = (int64_t) t*DSV4_HC*n_embd + h*n_embd + e;
+                const float xn = (zf ? zf[idx] : x[idx]*w_norm[h*n_embd + e])*rinv[t*DSV4_HC + h];
+                sum[t] += xn*(1.0f/(1.0f + expf(-g)));
+            }
         }
     }
 
@@ -648,8 +639,12 @@ static void dsv4_hc_mix_launch(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     auto up = wu.mode == HC_W_Q8_RP ? dsv4_hc_mix_up_f32<HC_W_Q8_RP, NT>
             : wu.mode == HC_W_Q8    ? dsv4_hc_mix_up_f32<HC_W_Q8, NT>
                                     : dsv4_hc_mix_up_f32<HC_W_F32, NT>;
+    static const bool use_zf = []() {
+        const char * env = getenv("GGML_CUDA_DSV4_HC_OPT");
+        return env == nullptr || atoi(env) != 0;
+    }();
     up<<<(n_embd + wpb - 1)/wpb, DSV4_HC_MIX_UP_BLK, 0, ctx.stream()>>>(
-            (const float *) x->data, (const float *) w_norm->data, wu,
+            (const float *) x->data, (const float *) w_norm->data, use_zf ? zf : nullptr, wu,
             lo, rinv, (float *) dst->data, n_embd, n_lo);
     CUDA_CHECK(cudaGetLastError());
 }

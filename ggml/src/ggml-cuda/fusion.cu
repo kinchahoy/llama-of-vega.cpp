@@ -2669,6 +2669,29 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             }
         }
 
+        // Keep hc_post gate inputs alive until dsv4_hc_post so ggml-alloc does not alias inject with dst.
+        if (i + 3 < cgraph->n_nodes &&
+                cgraph->nodes[i]->op == GGML_OP_SCALE &&
+                cgraph->nodes[i + 1]->op == GGML_OP_UNARY &&
+                cgraph->nodes[i + 2]->op == GGML_OP_SCALE &&
+                cgraph->nodes[i + 3]->op == GGML_OP_DSV4_HC_POST &&
+                ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { i + 3 }) &&
+                ggml_check_edges(cgraph, i, {{1, 0, 0}, {2, 0, 1}, {3, 2, 2}})) {
+            add_alloc_deps(i, i + 3);
+            i += 3;
+            continue;
+        }
+        if (i + 2 < cgraph->n_nodes &&
+                cgraph->nodes[i]->op == GGML_OP_UNARY &&
+                cgraph->nodes[i + 1]->op == GGML_OP_SCALE &&
+                cgraph->nodes[i + 2]->op == GGML_OP_DSV4_HC_POST &&
+                ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { i + 2 }) &&
+                ggml_check_edges(cgraph, i, {{1, 0, 0}, {2, 2, 1}})) {
+            add_alloc_deps(i, i + 2);
+            i += 2;
+            continue;
+        }
+
         ggml_cuda_moe_weighted_reduction_match match;
         if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match, /* for_alloc_deps = */ true)) {
             params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.experts), match.dst);

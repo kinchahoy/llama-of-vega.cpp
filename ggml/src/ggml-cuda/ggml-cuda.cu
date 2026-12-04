@@ -2380,7 +2380,7 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
 // entry COUNT while entry size scales with ubatch: eight entries reach 153 MiB per
 // device at -ub 8192 against 9.7 MiB at -ub 512. Two keeps that at about 39 MiB while
 // leaving a spare slot for a graph that interleaves two activations.
-#define GGML_CUDA_Q8_1_CACHE_MAX_ENTRIES 2
+#define GGML_CUDA_Q8_1_CACHE_MAX_ENTRIES 4
 
 // Hand back the quantized copy of src1 made earlier in this graph evaluation, or
 // allocate a fresh buffer and report a miss so the caller quantizes into it. The
@@ -2405,8 +2405,21 @@ char * ggml_cuda_q8_1_cache_acquire(
         return nullptr;
     }
 
+    static const bool q8_cache_view = []() {
+        const char * env = getenv("GGML_CUDA_Q8_CACHE_VIEW");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    const ggml_tensor * cache_key = src1;
+    if (q8_cache_view) {
+        // Walk pure metadata views/reshapes so reshaped consumers share the cached quantization.
+        while (cache_key->view_src != nullptr &&
+                (cache_key->op == GGML_OP_VIEW || cache_key->op == GGML_OP_RESHAPE)) {
+            cache_key = cache_key->view_src;
+        }
+    }
+
     for (const ggml_backend_cuda_context::q8_1_cache_entry & e : ctx.q8_1_cache) {
-        if (e.src1 == src1 && e.data == src1->data && e.variant == variant &&
+        if (e.src1 == cache_key && e.data == src1->data && e.variant == variant &&
             e.ne_padded == ne_padded && e.nbytes == nbytes &&
             e.stride[0] == s11 && e.stride[1] == s12 && e.stride[2] == s13 &&
             e.ne[0] == src1->ne[0] && e.ne[1] == src1->ne[1] &&
@@ -2449,7 +2462,7 @@ char * ggml_cuda_q8_1_cache_acquire(
         }
         return nullptr;
     }
-    e.src1      = src1;
+    e.src1      = cache_key;
     e.data      = src1->data;
     e.ne[0]     = src1->ne[0];
     e.ne[1]     = src1->ne[1];
