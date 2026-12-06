@@ -11,6 +11,7 @@ A few notes:
 - As much as possible, we'll try and inference with Q8 weights, both for accuracy and because packing / unpacking tinier quants can be surprising overhead on these GPUs  
 - My current server doesn't have a great PCI topology so I'm not optimizing for RCCL at this stage
 - The GPUs are power limited (170W for MI50, 220 for MI60)
+- By request I've added a [dockerized version](https://github.com/kinchahoy/llama-of-vega.cpp/tree/main/docker)
 
 I've pulled a lot of optimization ideas from many gfx906 focused repos (I've tried to have agents attribute the sources below). The few original ideas here (if any) are around setting the focus and encouraging agents to rebalance compute onto the faster card and leverage the slower card for its equally fast memory
 
