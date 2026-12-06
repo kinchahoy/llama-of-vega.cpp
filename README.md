@@ -18,8 +18,6 @@ I've pulled a lot of optimization ideas from many gfx906 focused repos (I've tri
 ## Current state & performance (2026-12-06)
 _AI-drafted_
 
-**Upstream:** [`ggml-org/llama.cpp@16daf82ee2`](https://github.com/ggml-org/llama.cpp/commit/16daf82ee2) | **Docs:** [Docker](docker/README.md) | [gfx906 Guide](gfx906/README.md) | [Server Presets](gfx906/server/models.ini) | [27B Journey](gfx906/27B-JOURNEY.md) | [Upstream README](README.llama.cpp.md)
-
 > **2x MI60 + MI50 (64 GiB HBM2, no tensor cores, no P2P/RCCL) | Unquantized F16 KV | Lossless speculative decoding | No expert dropping**
 
 | Model | Quant | Prompt (PP2048) | Plain TG | Best Serving TG | vs Upstream |
@@ -30,7 +28,9 @@ _AI-drafted_
 | **Inkling 2 Mini** *(1x MI60)* | **NVFP4 + Q8_0** | **1,081 t/s** | **47.0 t/s** | **57.8 t/s** (DSpark2) | **+70% PP / +54% TG** |
 | **Gemma 4 31B-it** | **Q8_0** | **~600 t/s** | **~33 t/s** | MTP2 (up to 3 slots) | - |
 
-*TheRock ROCm `10.3.0a20261110`, F16 KV, `-fa on`, `-sm tensor` (except single-GPU Inkling), `HIP_FORCE_DEV_KERNARG=1`, greedy decoding; kernel changes verified with `test-backend-ops` and logit-level KL-divergence. Full long-context (60-120K), multi-user, and per-preset breakdown: [gfx906/README.md](gfx906/README.md#benchmarks--presets).*
+*Upstream base: [`ggml-org/llama.cpp@16daf82ee2`](https://github.com/ggml-org/llama.cpp/commit/16daf82ee2) | TheRock ROCm `10.3.0a20261110`, F16 KV, `-fa on`, `-sm tensor` (except single-GPU Inkling), `HIP_FORCE_DEV_KERNARG=1`, greedy decoding; kernel changes verified with `test-backend-ops` and logit-level KL-divergence.*
+
+**Docs:** [Docker](docker/README.md) | [gfx906 Guide & Full Benchmarks](gfx906/README.md#benchmarks--presets) | [Server Presets](gfx906/server/models.ini) | [27B Journey](gfx906/27B-JOURNEY.md) | [Upstream README](README.llama.cpp.md)
 
 ## Quick start
 _AI-drafted_
