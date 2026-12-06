@@ -4292,6 +4292,77 @@ struct llama_sampler * llama_sampler_init_infill(const struct llama_vocab * voca
     );
 }
 
+bool llama_sampler_is_pure_greedy(const llama_sampler * smpl) {
+    if (!smpl) {
+        return false;
+    }
+    if (smpl->iface == &llama_sampler_greedy_i) {
+        return true;
+    }
+    if (smpl->iface != &llama_sampler_chain_i) {
+        return false;
+    }
+    const auto * chain = (const llama_sampler_chain *) smpl->ctx;
+    if (chain->samplers.empty() || chain->samplers.back().ptr->iface != &llama_sampler_greedy_i) {
+        return false;
+    }
+    for (size_t i = 0; i + 1 < chain->samplers.size(); ++i) {
+        const llama_sampler * s = chain->samplers[i].ptr;
+        if (s->iface == &llama_sampler_empty_i ||
+                s->iface == &llama_sampler_top_k_i ||
+                s->iface == &llama_sampler_top_p_i ||
+                s->iface == &llama_sampler_min_p_i ||
+                s->iface == &llama_sampler_top_n_sigma_i) {
+            continue;
+        }
+        if (s->iface == &llama_sampler_temp_i) {
+            const auto * c = (const llama_sampler_temp *) s->ctx;
+            if (c->temp >= 0.0f) {
+                continue;
+            }
+            return false;
+        }
+        if (s->iface == &llama_sampler_temp_ext_i) {
+            const auto * c = (const llama_sampler_temp_ext *) s->ctx;
+            if (c->temp >= 0.0f && c->delta == 0.0f) {
+                continue;
+            }
+            return false;
+        }
+        if (s->iface == &llama_sampler_typical_i) {
+            const auto * c = (const llama_sampler_typical *) s->ctx;
+            if (c->p >= 1.0f) {
+                continue;
+            }
+            return false;
+        }
+        if (s->iface == &llama_sampler_penalties_i) {
+            const auto * c = (const llama_sampler_penalties *) s->ctx;
+            if (c->penalty_last_n == 0 ||
+                    (c->penalty_repeat == 1.0f && c->penalty_freq == 0.0f && c->penalty_present == 0.0f)) {
+                continue;
+            }
+            return false;
+        }
+        if (s->iface == &llama_sampler_dry_i) {
+            const auto * c = (const llama_sampler_dry *) s->ctx;
+            if (c->dry_multiplier == 0.0f || c->dry_penalty_last_n == 0) {
+                continue;
+            }
+            return false;
+        }
+        if (s->iface == &llama_sampler_xtc_i) {
+            const auto * c = (const llama_sampler_xtc *) s->ctx;
+            if (c->probability <= 0.0f || c->threshold > 0.5f) {
+                continue;
+            }
+            return false;
+        }
+        return false;
+    }
+    return true;
+}
+
 void llama_sampler_copy(const struct llama_sampler * src, struct llama_sampler * dst) {
     if (!src || !dst || src == dst) {
         return;

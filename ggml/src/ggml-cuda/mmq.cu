@@ -112,18 +112,24 @@ static ggml_prec ggml_cuda_mmq_get_prec_env() {
     return GGML_PREC_UNDEFINED;
 }
 
+// GGML_CUDA_MMQ_PREC if set, else the src1 precision requested by the graph
+static ggml_prec ggml_cuda_mmq_get_prec(const ggml_prec prec_requested) {
+    static const ggml_prec prec_env = ggml_cuda_mmq_get_prec_env();
+    return prec_env != GGML_PREC_UNDEFINED ? prec_env : prec_requested;
+}
+
+bool ggml_cuda_mmq_prec_src1_supported(const ggml_prec prec_requested) {
+    const ggml_prec prec = ggml_cuda_mmq_get_prec(prec_requested);
+    return prec == GGML_PREC_UNDEFINED || prec == GGML_PREC_Q8 || prec == GGML_PREC_Q4;
+}
+
 // src1 is quantized to Q8_1 unless the FP4 types can use 4-bit activations, in which case they
 // default to the native W4A4 instructions on Blackwell.
-static ggml_prec ggml_cuda_mmq_get_prec_src1(const ggml_type type, const ggml_prec prec_requested, const int cc) {
-    static const ggml_prec prec_env = ggml_cuda_mmq_get_prec_env();
-
-    ggml_prec prec = prec_env;
-    if (prec == GGML_PREC_UNDEFINED) {
-        prec = prec_requested;
-    }
+ggml_prec ggml_cuda_mmq_get_prec_src1(const ggml_type type, const ggml_prec prec_requested, const int cc) {
+    GGML_ASSERT(ggml_cuda_mmq_prec_src1_supported(prec_requested));
+    const ggml_prec prec = ggml_cuda_mmq_get_prec(prec_requested);
 
     // Q4 only for the FP4 types on Blackwell
-    GGML_ASSERT(prec == GGML_PREC_UNDEFINED || prec == GGML_PREC_Q8 || prec == GGML_PREC_Q4);
     const bool can_use_q4 = (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4) && blackwell_mma_available(cc);
     if (prec == GGML_PREC_Q8 || !can_use_q4) {
         return GGML_PREC_Q8;
@@ -173,12 +179,12 @@ static int ggml_cuda_mmq_get_J_best(
 void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
-    GGML_ASSERT(        src1->type == GGML_TYPE_F32);
+    GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
 
     // Fused gate/up/GLU: src0 is the up weight, dst the GLU output.
-    // Fused scale (no gate): dst is the MUL that applies the weight scale to the MUL_MAT.
+    // Fused scale (no gate): dst is the MUL_MAT whose attached weight scale is applied.
     const ggml_tensor * gate = fusion ? fusion->gate : nullptr;
     ggml_cuda_mm_fusion_args_device fusion_device = {};
     if (fusion) {
@@ -219,7 +225,6 @@ void ggml_cuda_mul_mat_q(
     GGML_ASSERT(!ids || ids->nb[0] == ggml_type_size(ids->type));
 
     const char  * src0_d = (const char  *) src0->data;
-    const float * src1_d = (const float *) src1->data;
     float       *  dst_d = (float       *)  dst->data;
 
     // If src0 (or the fused gate weight) is a temporary compute buffer, clear any potential padding.
@@ -246,7 +251,7 @@ void ggml_cuda_mul_mat_q(
 
     const bool fallback = ggml_cuda_mmq_needs_fallback(ne01);
 
-    // With fusion dst is the GLU output or the scale node, not a MUL_MAT; the src1 precision requested by the fused MUL_MATs is in the fusion args.
+    // With fusion dst can be the GLU output, not a MUL_MAT; the src1 precision requested by the fused MUL_MATs is in the fusion args.
     const ggml_prec prec_src1 = ggml_cuda_mmq_get_prec_src1(src0->type, fusion ? fusion->prec_src1 : ggml_prec_get_src(dst, 1), cc);
 
     const bool use_native_fp4 = prec_src1 == GGML_PREC_Q4;
@@ -337,15 +342,16 @@ void ggml_cuda_mul_mat_q(
             const int64_t iter_ne11 = std::min(chunk_ne11, ne11 - col);
 
             if (!src1_q8_1_hit) {
+                const char * src1_col = (const char *) src1->data + col*src1->nb[1];
                 if (use_native_fp4) {
                     static constexpr size_t align_float8 = 32;
                     const bool use_aligned_float8 = ggml_cuda_is_aligned(src1, align_float8);
                     static_assert(sizeof(block_fp4_mmq) == 4 * sizeof(block_q8_1));
-                    quantize_mmq_fp4_cuda(src1_d + col*qs11, nullptr, src1_q8_1_ptr, src1_scale.ptr,
+                    quantize_mmq_fp4_cuda(src1_col, src1->type, nullptr, src1_q8_1_ptr, src1_scale.ptr,
                                           src0->type, use_aligned_float8, ne10, qs11, qs12, qs13,
                                           ne10_padded, iter_ne11, ne12, ne13, stream);
                 } else {
-                    quantize_mmq_q8_1_cuda(src1_d + col*qs11, nullptr, src1_q8_1_ptr, src0->type,
+                    quantize_mmq_q8_1_cuda(src1_col, src1->type, nullptr, src1_q8_1_ptr, src0->type,
                                            ne10, qs11, qs12, qs13, ne10_padded,
                                            iter_ne11, ne12, ne13, stream);
                 }
@@ -464,7 +470,7 @@ void ggml_cuda_mul_mat_q(
         const int64_t iter_ne12 = std::min(chunk_ne12, ne12 - token);
         const int64_t iter_rows = iter_ne12*n_expert_used;
         const int32_t * ids_chunk = (const int32_t *) ids->data + token*ids_s1;
-        const float * src1_chunk = src1_d + token*src_s12;
+        const void * src1_chunk = (const char *) src1->data + token*src1->nb[2];
         float * dst_chunk = dst_d + token*s2;
 
         ggml_cuda_launch_mm_ids_helper(ctx.pool(), ids_chunk, ids_src1.get(), ids_dst.get(), tile_spec.get(),
@@ -476,19 +482,19 @@ void ggml_cuda_mul_mat_q(
             static constexpr size_t align_float8 = 32;
             const bool use_aligned_float8 = ggml_cuda_is_aligned(src1, align_float8);
             if (dedup_bcast) {
-                quantize_scatter_mmq_fp4_cuda(src1_chunk, ids_src1.get(), src1_q8_1.get(), src1_scale.ptr,
+                quantize_scatter_mmq_fp4_cuda(src1_chunk, src1->type, ids_src1.get(), src1_q8_1.get(), src1_scale.ptr,
                     src0->type, use_aligned_float8, ne10, src_s12, ne10_padded, iter_ne12,
                     iter_rows, n_expert_used, stream);
             } else {
-                quantize_mmq_fp4_cuda(src1_chunk, ids_src1.get(), src1_q8_1.get(), src1_scale.ptr,
+                quantize_mmq_fp4_cuda(src1_chunk, src1->type, ids_src1.get(), src1_q8_1.get(), src1_scale.ptr,
                     src0->type, use_aligned_float8, ne10, src_s11, src_s12, src_s13,
                     ne10_padded, iter_rows, 1, 1, stream);
             }
         } else if (dedup_bcast) {
-            quantize_scatter_mmq_q8_1_cuda(src1_chunk, ids_src1.get(), src1_q8_1.get(), src0->type,
+            quantize_scatter_mmq_q8_1_cuda(src1_chunk, src1->type, ids_src1.get(), src1_q8_1.get(), src0->type,
                 ne10, src_s12, ne10_padded, iter_ne12, iter_rows, n_expert_used, stream);
         } else {
-            quantize_mmq_q8_1_cuda(src1_chunk, ids_src1.get(), src1_q8_1.get(), src0->type,
+            quantize_mmq_q8_1_cuda(src1_chunk, src1->type, ids_src1.get(), src1_q8_1.get(), src0->type,
                 ne10, src_s11, src_s12, src_s13, ne10_padded, iter_rows, 1, 1, stream);
         }
         CUDA_CHECK(cudaGetLastError());

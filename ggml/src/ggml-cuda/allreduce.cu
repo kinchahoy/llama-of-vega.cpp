@@ -71,10 +71,16 @@ static __device__ __forceinline__ int ggml_cuda_ar_signal_get(const int * p) {
 // false-sharing stalls on the polling GPU.
 static constexpr size_t GGML_CUDA_AR_ARRIVAL_STRIDE = 64;
 
-// Number of blocks the chunked kernel launches with.  Each block stripes a
-// disjoint slice of the data and synchronizes through its own arrival-token
-// slot so multiple SMs can pump PCIe stores in parallel.
-static constexpr int GGML_CUDA_AR_KERNEL_BLOCKS = 8;
+// Number of blocks the chunked kernel launches with for each bucket.
+static constexpr int GGML_CUDA_AR_KERNEL_BLOCKS    = 8;
+static constexpr int GGML_CUDA_AR_KERNEL_BLOCKS_B4 = 4;
+static constexpr int GGML_CUDA_AR_KERNEL_BLOCKS_B1 = 1;
+
+// Staging slot sizes (bytes per GPU per slot) and wire-byte thresholds for small buckets.
+static constexpr size_t GGML_CUDA_AR_B1_THRESH_BYTES = 4096;
+static constexpr size_t GGML_CUDA_AR_B1_SLOT_BYTES   = 8192;
+static constexpr size_t GGML_CUDA_AR_B4_THRESH_BYTES = 16384;
+static constexpr size_t GGML_CUDA_AR_B4_SLOT_BYTES   = 32768;
 
 // Number of slots in the staging / arrival ring.  Two slots are enough: AR N+1 is a
 // barrier, so when a rank starts AR N+2 its peer has finished reading slot[N%2].
@@ -146,10 +152,11 @@ static __global__ void ggml_cuda_ar_kernel(
     const int token = s_token;
     const int slot  = token % GGML_CUDA_AR_POOL_SIZE;
 
+    const int nb              = gridDim.x;
     T_wire       * host_mine  = host_mine_base  + slot * slot_elems;
     const T_wire * host_other = host_other_base + slot * slot_elems;
-    int       * arrival_mine  = arrival + (slot * 2 + rank)     * GGML_CUDA_AR_KERNEL_BLOCKS * ARRIVAL_INTS;
-    const int * arrival_other = arrival + (slot * 2 + 1 - rank) * GGML_CUDA_AR_KERNEL_BLOCKS * ARRIVAL_INTS;
+    int       * arrival_mine  = arrival + (slot * 2 + rank)     * nb * ARRIVAL_INTS;
+    const int * arrival_other = arrival + (slot * 2 + 1 - rank) * nb * ARRIVAL_INTS;
 
     // Phase 1: cast sendbuf (T_dst) -> host_mine (T_wire) and store as vectors.
     {
@@ -323,11 +330,14 @@ struct ggml_cuda_ar_pipeline {
     size_t   copy_threshold;
     size_t   copy_chunk_bytes;
     size_t   bf16_threshold; // tensors >= this size (bytes) are reduced via FP32->BF16 round-trip; 0 disables
+    bool     ar_cap;         // cap small AR block count via dedicated buckets (GGML_CUDA_AR_CAP=1 enables)
     uint64_t call_count;
 
     // Per-device resources.
-    ggml_cuda_ar_host_mapping host_buf[GGML_CUDA_MAX_DEVICES];   // pinned staging (chunked kernel)
-    ggml_cuda_ar_host_mapping host_large[GGML_CUDA_MAX_DEVICES]; // pinned staging (copy-engine)
+    ggml_cuda_ar_host_mapping host_buf[GGML_CUDA_MAX_DEVICES];    // pinned staging (chunked kernel, 8-block bucket)
+    ggml_cuda_ar_host_mapping host_buf_b1[GGML_CUDA_MAX_DEVICES]; // pinned staging (1-block small bucket)
+    ggml_cuda_ar_host_mapping host_buf_b4[GGML_CUDA_MAX_DEVICES]; // pinned staging (4-block medium bucket)
+    ggml_cuda_ar_host_mapping host_large[GGML_CUDA_MAX_DEVICES];  // pinned staging (copy-engine)
     char *                    dev_tmp[GGML_CUDA_MAX_DEVICES];    // device scratch for copy-engine path
     // Slab path: BF16 copy of the local input, written on streams[i]; src_read_done[i] marks the last read of the F32 input.
     char *                    dev_src[GGML_CUDA_MAX_DEVICES];
@@ -352,13 +362,17 @@ struct ggml_cuda_ar_pipeline {
     cudaEvent_t              dev_tmp_kernel_done[GGML_CUDA_MAX_DEVICES];
     bool                     dev_tmp_kernel_done_valid;
 
-    // Arrival ring: ARRIVAL_STRIDE bytes between adjacent ints.  Mapped pinned
+    // Arrival rings: ARRIVAL_STRIDE bytes between adjacent ints.  Mapped pinned
     // memory; CPU never reads/writes -- only the kernel and cudaMemset.
     // Indexed as [slot][rank][block] inside ggml_cuda_ar_kernel.
     ggml_cuda_ar_host_mapping arrival;
+    ggml_cuda_ar_host_mapping arrival_b1;
+    ggml_cuda_ar_host_mapping arrival_b4;
 
-    // Chunked kernel: per-device, per-block AR counter in device memory.
+    // Chunked kernel: per-device, per-block AR counters in device memory.
     int *                    counter[GGML_CUDA_MAX_DEVICES];
+    int *                    counter_b1[GGML_CUDA_MAX_DEVICES];
+    int *                    counter_b4[GGML_CUDA_MAX_DEVICES];
 
     // Split-launch plan, filled by ggml_cuda_ar_prepare for ggml_cuda_ar_launch_rank.
     struct {
@@ -454,6 +468,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     // ne).  Set GGML_CUDA_AR_BF16_THRESHOLD=0 to disable, or to a larger
     // byte threshold to opt out for small tensors.
     p->bf16_threshold   = ggml_cuda_ar_env_u64("GGML_CUDA_AR_BF16_THRESHOLD", 1);
+    p->ar_cap           = ggml_cuda_ar_env_u64("GGML_CUDA_AR_CAP", 0) != 0;
     for (size_t i = 0; i < n_devices; ++i) {
         p->devices[i] = devices[i];
     }
@@ -510,29 +525,43 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
         }
     }
 
-    // Arrival ring: cache-line padded so each GPU's int is on its own line.
+    // Arrival rings: cache-line padded so each GPU's int is on its own line.
     const size_t arrival_bytes =
         (size_t)GGML_CUDA_AR_POOL_SIZE * n_devices *
         GGML_CUDA_AR_KERNEL_BLOCKS * GGML_CUDA_AR_ARRIVAL_STRIDE;
-    if (p->arrival.alloc(arrival_bytes) != cudaSuccess) {
-        GGML_LOG_ERROR("%s: alloc for arrival ring failed (%zu bytes)\n",
-                       __func__, arrival_bytes);
+    const size_t arrival_b1_bytes =
+        (size_t)GGML_CUDA_AR_POOL_SIZE * n_devices *
+        GGML_CUDA_AR_KERNEL_BLOCKS_B1 * GGML_CUDA_AR_ARRIVAL_STRIDE;
+    const size_t arrival_b4_bytes =
+        (size_t)GGML_CUDA_AR_POOL_SIZE * n_devices *
+        GGML_CUDA_AR_KERNEL_BLOCKS_B4 * GGML_CUDA_AR_ARRIVAL_STRIDE;
+    if (p->arrival.alloc(arrival_bytes) != cudaSuccess ||
+            p->arrival_b1.alloc(arrival_b1_bytes) != cudaSuccess ||
+            p->arrival_b4.alloc(arrival_b4_bytes) != cudaSuccess) {
+        GGML_LOG_ERROR("%s: alloc for arrival rings failed\n", __func__);
         ggml_cuda_ar_pipeline_free(p);
         return nullptr;
     }
     ggml_cuda_set_device(p->devices[0]);
-    if (cudaMemset(p->arrival.dev, 0, arrival_bytes) != cudaSuccess) {
-        GGML_LOG_ERROR("%s: cudaMemset for arrival ring failed (%zu bytes)\n",
-                       __func__, arrival_bytes);
+    if (cudaMemset(p->arrival.dev, 0, arrival_bytes) != cudaSuccess ||
+            cudaMemset(p->arrival_b1.dev, 0, arrival_b1_bytes) != cudaSuccess ||
+            cudaMemset(p->arrival_b4.dev, 0, arrival_b4_bytes) != cudaSuccess) {
+        GGML_LOG_ERROR("%s: cudaMemset for arrival rings failed\n", __func__);
         ggml_cuda_ar_pipeline_free(p);
         return nullptr;
     }
 
     for (size_t i = 0; i < n_devices; ++i) {
         ggml_cuda_set_device(p->devices[i]);
-        const size_t counter_bytes = GGML_CUDA_AR_KERNEL_BLOCKS * sizeof(int);
+        const size_t counter_bytes    = GGML_CUDA_AR_KERNEL_BLOCKS * sizeof(int);
+        const size_t counter_b1_bytes = GGML_CUDA_AR_KERNEL_BLOCKS_B1 * sizeof(int);
+        const size_t counter_b4_bytes = GGML_CUDA_AR_KERNEL_BLOCKS_B4 * sizeof(int);
         if (cudaMalloc(reinterpret_cast<void **>(&p->counter[i]), counter_bytes) != cudaSuccess ||
-                cudaMemset(p->counter[i], 0, counter_bytes) != cudaSuccess) {
+                cudaMemset(p->counter[i], 0, counter_bytes) != cudaSuccess ||
+                cudaMalloc(reinterpret_cast<void **>(&p->counter_b1[i]), counter_b1_bytes) != cudaSuccess ||
+                cudaMemset(p->counter_b1[i], 0, counter_b1_bytes) != cudaSuccess ||
+                cudaMalloc(reinterpret_cast<void **>(&p->counter_b4[i]), counter_b4_bytes) != cudaSuccess ||
+                cudaMemset(p->counter_b4[i], 0, counter_b4_bytes) != cudaSuccess) {
             GGML_LOG_ERROR("%s: alloc for AR counter failed on device %d\n", __func__, p->devices[i]);
             ggml_cuda_ar_pipeline_free(p);
             return nullptr;
@@ -543,9 +572,13 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     // kernel can write the next slot's data while the peer is still reading
     // the previous slot's. Indexed by (slot * buf_bytes) at the call site.
     p->buf_bytes = GGML_CUDA_AR_MAX_BYTES;
-    const size_t host_buf_total = (size_t) GGML_CUDA_AR_POOL_SIZE * p->buf_bytes;
+    const size_t host_buf_total    = (size_t) GGML_CUDA_AR_POOL_SIZE * p->buf_bytes;
+    const size_t host_buf_b1_total = (size_t) GGML_CUDA_AR_POOL_SIZE * GGML_CUDA_AR_B1_SLOT_BYTES;
+    const size_t host_buf_b4_total = (size_t) GGML_CUDA_AR_POOL_SIZE * GGML_CUDA_AR_B4_SLOT_BYTES;
     for (size_t i = 0; i < n_devices; ++i) {
-        if (p->host_buf[i].alloc(host_buf_total) != cudaSuccess) {
+        if (p->host_buf[i].alloc(host_buf_total) != cudaSuccess ||
+                p->host_buf_b1[i].alloc(host_buf_b1_total) != cudaSuccess ||
+                p->host_buf_b4[i].alloc(host_buf_b4_total) != cudaSuccess) {
             GGML_LOG_ERROR("%s: alloc for staging failed (%zu bytes)\n",
                            __func__, host_buf_total);
             ggml_cuda_ar_pipeline_free(p);
@@ -605,6 +638,8 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
 
     for (int i = 0; i < p->n_devices; ++i) {
         p->host_buf[i].free();
+        p->host_buf_b1[i].free();
+        p->host_buf_b4[i].free();
         p->host_large[i].free();
         if (p->dev_tmp[i]) {
             ggml_cuda_set_device(p->devices[i]);
@@ -645,10 +680,18 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
         }
     }
     p->arrival.free();
+    p->arrival_b1.free();
+    p->arrival_b4.free();
     for (int i = 0; i < p->n_devices; ++i) {
+        ggml_cuda_set_device(p->devices[i]);
         if (p->counter[i]) {
-            ggml_cuda_set_device(p->devices[i]);
             CUDA_CHECK(cudaFree(p->counter[i]));
+        }
+        if (p->counter_b1[i]) {
+            CUDA_CHECK(cudaFree(p->counter_b1[i]));
+        }
+        if (p->counter_b4[i]) {
+            CUDA_CHECK(cudaFree(p->counter_b4[i]));
         }
     }
     delete p;
@@ -926,17 +969,43 @@ static void ggml_cuda_ar_launch_chunk(
         size_t chunk_elems, ggml_type input_type, bool use_bf16) {
     const int peer = 1 - i;  // valid for n == 2 only
 
+    const size_t wire_type_size = ggml_type_size(use_bf16 ? GGML_TYPE_BF16 : input_type);
+    const size_t wire_bytes     = chunk_elems * wire_type_size;
+
+    int       n_blocks   = GGML_CUDA_AR_KERNEL_BLOCKS;
+    uint8_t * host_mine  = p->host_buf[i].dev;
+    uint8_t * host_other = p->host_buf[peer].dev;
+    size_t    slot_bytes = p->buf_bytes;
+    uint8_t * arrival    = p->arrival.dev;
+    int     * counter    = p->counter[i];
+
+    if (p->ar_cap && wire_bytes <= GGML_CUDA_AR_B1_THRESH_BYTES) {
+        n_blocks   = GGML_CUDA_AR_KERNEL_BLOCKS_B1;
+        host_mine  = p->host_buf_b1[i].dev;
+        host_other = p->host_buf_b1[peer].dev;
+        slot_bytes = GGML_CUDA_AR_B1_SLOT_BYTES;
+        arrival    = p->arrival_b1.dev;
+        counter    = p->counter_b1[i];
+    } else if (p->ar_cap && wire_bytes <= GGML_CUDA_AR_B4_THRESH_BYTES) {
+        n_blocks   = GGML_CUDA_AR_KERNEL_BLOCKS_B4;
+        host_mine  = p->host_buf_b4[i].dev;
+        host_other = p->host_buf_b4[peer].dev;
+        slot_bytes = GGML_CUDA_AR_B4_SLOT_BYTES;
+        arrival    = p->arrival_b4.dev;
+        counter    = p->counter_b4[i];
+    }
+
 #define LAUNCH_AR_KERNEL(T_dst, T_wire) \
-    ggml_cuda_ar_kernel<T_dst, T_wire><<<dim3(GGML_CUDA_AR_KERNEL_BLOCKS), dim3(256), 0, stream>>>( \
+    ggml_cuda_ar_kernel<T_dst, T_wire><<<dim3(n_blocks), dim3(256), 0, stream>>>( \
         reinterpret_cast<const T_dst *>(data), \
         reinterpret_cast<T_dst *>(data), \
-        reinterpret_cast<T_wire *>(p->host_buf[i].dev), \
-        reinterpret_cast<const T_wire *>(p->host_buf[peer].dev), \
-        p->buf_bytes / sizeof(T_wire), \
+        reinterpret_cast<T_wire *>(host_mine), \
+        reinterpret_cast<const T_wire *>(host_other), \
+        slot_bytes / sizeof(T_wire), \
         static_cast<int>(chunk_elems), \
-        reinterpret_cast<int *>(p->arrival.dev), \
+        reinterpret_cast<int *>(arrival), \
         i, \
-        p->counter[i])
+        counter)
 
     if (use_bf16) {
         GGML_ASSERT(input_type == GGML_TYPE_F32);

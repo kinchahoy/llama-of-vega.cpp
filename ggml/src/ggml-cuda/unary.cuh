@@ -95,6 +95,22 @@ void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary
 
 void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node);
 
+void ggml_cuda_op_gdn_gates(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * alpha,
+        const ggml_tensor * ssm_dt,
+        const ggml_tensor * ssm_a,
+        ggml_tensor       * gate_dst,
+        const ggml_tensor * beta,
+        ggml_tensor       * beta_dst);
+
+void ggml_cuda_op_moe_shared_gate_add(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * moe_out,
+        const ggml_tensor * shexp,
+        const ggml_tensor * gate_in,
+        ggml_tensor       * dst);
+
 __device__ __forceinline__ float ggml_cuda_op_silu_single(float x) {
     return x / (1.0f + expf(-x));
 }
