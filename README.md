@@ -22,13 +22,13 @@ _AI-drafted_
 
 Measured on **2x MI60 + MI50 (64 GiB HBM2, no tensor cores, no P2P/RCCL)** with **unquantized F16 KV**, **no expert dropping**, and **lossless speculative decoding**:
 
-| Model | Weights / KV | Prompt (PP2048) | Plain TG | Speculative / Multi-user | Notes |
+| Model | Weights / KV | Prompt (PP2048) | Plain TG | vs Upstream | Speculative / Long-ctx / Multi-user |
 | --- | --- | ---: | ---: | --- | --- |
-| **Qwen4-35B-A3B** | **Q8_0** / F16 | **~1,300+ t/s** | **84.7 t/s** (86.5 peak) | **92.5 t/s** DFlash2-3 (**115** code / **102** math) | 2x GPU TP; 75.3 t/s plain @ 8K ctx; preset `qwen435B` |
-| **Qwen3.8-27B** | **Q8_0** / F16 | **704 t/s** | **39.3 t/s** | **63.4 t/s** DFlash2-5 / **~98 t/s** 4-user MTP2 | 2x GPU TP; 47.8 t/s @ 60K (DFlash2), 37.6 @ 100K in 262K pool; `qwen27b`, `qwen27b-dflash` |
-| **Qwen3.8 Flash Next** | **UD-IQ3_XXS** / F16 | **673 t/s** | **56.8 t/s** | **55.2 t/s** @ 60K (DFlash2-3) / **~41 t/s** 4-user | 2x GPU TP; Q8_0 draft on MI50; 131K pool plain; `flashnext`, `flashnext-long` |
-| **Inkling 2 Mini** | **NVFP4 + Q8_0** / F16 | **1,081 t/s** | **47.0 t/s** | **57.8 t/s** DSpark2 (**46.6** @ 68K) | **Single MI60** (`ub 2048` PP, 836 @ `ub 512`), 262K / 4 slots; `inkling` |
-| **Gemma 4 31B-it** | **Q8_0** / F16 | **~600 t/s** | **~33 t/s** | MTP2, up to 3 slots (235K pool) | 2x GPU TP; `gemma4`, `gemma4-mtp` |
+| **Qwen4-35B-A3B** | **Q8_0** / F16 | **~1,300+ t/s** | **84.7 t/s** (86.5 peak) | **+25% PP / +21% TG** | **92.5 t/s** DFlash2-3 (**115** code / **102** math); 75.3 plain @ 8K (`qwen435B`) |
+| **Qwen3.8-27B** | **Q8_0** / F16 | **704 t/s** | **39.3 t/s** | **+57% PP / +20% TG** | **63.4 t/s** DFlash2-5 (**47.8** @ 60K); **~98 t/s** 4-user MTP2 in 262K pool (`qwen27b`) |
+| **Qwen3.8 Flash Next** | **UD-IQ3_XXS** / F16 | **673 t/s** | **56.8 t/s** | **>2x PP / ~+45% TG** | **55.2 t/s** @ 60K (DFlash2-3); **~41 t/s** 4-user in 131K pool (`flashnext`) |
+| **Inkling 2 Mini** *(1x MI60)* | **NVFP4 + Q8_0** / F16 | **1,081 t/s** | **47.0 t/s** | **+70% PP / +54% TG** | **57.8 t/s** DSpark2 (**46.6** @ 68K); 262K / 4 slots on 1 GPU (`inkling`) |
+| **Gemma 4 31B-it** | **Q8_0** / F16 | **~600 t/s** | **~33 t/s** | - | MTP2, up to 3 slots in 235K pool (`gemma4`, `gemma4-mtp`) |
 
 *Settings: TheRock ROCm `10.3.0a20261110`, `-fa on`, `-sm tensor` (except single-GPU Inkling), `HIP_FORCE_DEV_KERNARG=1`. Greedy decoding unless noted; all kernel changes verified against CPU references (`test-backend-ops`) and logit-level KL-divergence. Server presets live in [gfx906/server/models.ini](gfx906/server/models.ini) (each preset's context is one unified KV pool shared across slots; also includes `qwen27b-xhigh`, `qwen27b-no-reasoning`, `gpt-oss-120b`).*
 
