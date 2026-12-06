@@ -24,11 +24,11 @@ _AI-drafted_
   <thead>
     <tr>
       <th rowspan="2" align="left">Model</th>
-      <th colspan="3" align="center">Measured vs Upstream (<a href="https://github.com/ggml-org/llama.cpp/commit/16daf82ee2">16daf82ee2</a>)</th>
+      <th colspan="3" align="center">Measured vs. llama.cpp (<a href="https://github.com/ggml-org/llama.cpp/commit/16daf82ee2">16daf82ee2</a>)</th>
     </tr>
     <tr>
       <th align="right">PP2048</th>
-      <th align="right">TG</th>
+      <th align="right">TG128</th>
       <th align="right">Spec TG</th>
     </tr>
   </thead>
