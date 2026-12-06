@@ -20,6 +20,8 @@ _AI-drafted_
 
 **Status datestamp: 2026-12-06** | Upstream base: [`ggml-org/llama.cpp` `16daf82ee2`](https://github.com/ggml-org/llama.cpp/commit/16daf82ee2)
 
+**Docs:** [gfx906 Guide](gfx906/README.md) | [Docker Setup](docker/README.md) | [Server Presets](gfx906/server/models.ini) | [27B Optimization Journey](gfx906/27B-JOURNEY.md) | [Upstream README](README.llama.cpp.md)
+
 `llama-of-vega.cpp` is a community fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) tuned for long-context (50-100K+ token), 1-4 parallel slot agentic inference on legacy AMD **Vega 20 / gfx906** GPUs (**Radeon Instinct MI60 / MI50**, 32 GiB HBM2 each, no matrix units / MFMA). It is not affiliated with or endorsed by the upstream llama.cpp project; the full upstream README is preserved in [README.llama.cpp.md](README.llama.cpp.md).
 
 - **Target workload**: Long-context agentic inference (**50-100K+ tokens**, where both prompt processing and token generation matter) across **1-4 parallel slots** on legacy 32 GiB AMD gfx906 hardware.
@@ -146,10 +148,10 @@ _AI-drafted_
 
 _AI-drafted_
 
-**Run the server.** [gfx906/server/serve.sh](gfx906/server/serve.sh) starts a router `llama-server` with the tuned presets in [gfx906/server/models.ini](gfx906/server/models.ini) (`qwen27b`, `flashnext`, `flashnext-long`, `gemma4`). Two optional gitignored files override it per machine: `gfx906/server/env.local.sh` (sourced first, e.g. your TheRock env) and `gfx906/server/models.local.ini` (copy of `models.ini` with local model paths).
+**Run the server.** [gfx906/server/serve.sh](gfx906/server/serve.sh) starts a router `llama-server` with the tuned presets in [gfx906/server/models.ini](gfx906/server/models.ini) (`qwen435B`, `qwen27b`, `qwen27b-dflash`, `flashnext`, `flashnext-long`, `inkling`, `gemma4`, and more). Two optional gitignored files override it per machine: `gfx906/server/env.local.sh` (sourced first, e.g. your TheRock env) and `gfx906/server/models.local.ini` (copy of `models.ini` with local model paths).
 
 ```bash
-BUILD=$PWD/build-gfx906 gfx906/server/serve.sh   # port 8080, loads qwen27b on startup
+BUILD=$PWD/build-gfx906 gfx906/server/serve.sh   # port 8080, loads requested preset on demand
 curl http://127.0.0.1:8080/v1/chat/completions -d '{"model": "qwen27b", "messages": [{"role": "user", "content": "hi"}]}'
 ```
 
