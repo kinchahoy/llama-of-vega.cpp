@@ -26,13 +26,11 @@ _AI-drafted_
     <tr>
       <th rowspan="2" align="left">Model</th>
       <th colspan="2" align="center">Measured vs Upstream</th>
-      <th colspan="2" align="center">Speculative Decode</th>
+      <th rowspan="2" align="right">Spec TG <em>(vs plain)</em></th>
     </tr>
     <tr>
       <th align="right">PP2048</th>
       <th align="right">Plain TG</th>
-      <th align="right">Spec TG <em>(vs plain)</em></th>
-      <th align="left">Method</th>
     </tr>
   </thead>
   <tbody>
@@ -40,34 +38,30 @@ _AI-drafted_
       <td><strong>Qwen4-35B-A3B</strong> @ Q8_0</td>
       <td align="right"><strong>1,349 t/s</strong> (+25%)</td>
       <td align="right"><strong>84.7 t/s</strong> (+21%)</td>
-      <td align="right"><strong>92.5 t/s</strong> (+9%)</td>
-      <td>DFlash2-3 <em>(115 code)</em></td>
+      <td align="right"><strong>92.5 t/s</strong> (+9%)<sup>1</sup></td>
     </tr>
     <tr>
       <td><strong>Qwen3.8-27B</strong> @ Q8_0</td>
       <td align="right"><strong>704 t/s</strong> (+57%)</td>
       <td align="right"><strong>39.3 t/s</strong> (+20%)</td>
-      <td align="right"><strong>63.4 t/s</strong> (+61%)</td>
-      <td>DFlash2-5 <em>(47.8 @ 60K)</em></td>
+      <td align="right"><strong>63.4 t/s</strong> (+61%)<sup>1</sup></td>
     </tr>
     <tr>
       <td><strong>Qwen3.8 Flash Next</strong> @ UD-IQ3_XXS</td>
       <td align="right"><strong>673 t/s</strong> (&gt;2x)</td>
       <td align="right"><strong>56.8 t/s</strong> (~+45%)</td>
-      <td align="right"><strong>55.2 t/s</strong> @ 60K</td>
-      <td>DFlash2-3 <em>(Q8_0 draft)</em></td>
+      <td align="right"><strong>55.2 t/s</strong> @ 60K<sup>1</sup></td>
     </tr>
     <tr>
       <td><strong>Inkling 2 Mini</strong> @ NVFP4+Q8_0 <em>(1x MI60)</em></td>
       <td align="right"><strong>836 t/s</strong> (+70%)</td>
       <td align="right"><strong>47.0 t/s</strong> (+54%)</td>
-      <td align="right"><strong>57.8 t/s</strong> (+23%)</td>
-      <td>DSpark2 <em>(46.6 @ 68K)</em></td>
+      <td align="right"><strong>57.8 t/s</strong> (+23%)<sup>2</sup></td>
     </tr>
   </tbody>
 </table>
 
-*Upstream base: [`ggml-org/llama.cpp@16daf82ee2`](https://github.com/ggml-org/llama.cpp/commit/16daf82ee2) | TheRock ROCm `10.3.0a20261110`, F16 KV, `-fa on`, `-sm tensor` (except single-GPU Inkling), `HIP_FORCE_DEV_KERNARG=1`, greedy decoding; kernel changes verified with `test-backend-ops` and logit-level KL-divergence.*
+*<sup>1</sup> DFlash2 (Qwen4 up to 115 t/s on code); <sup>2</sup> repacked DSpark2. Upstream base: [`ggml-org/llama.cpp@16daf82ee2`](https://github.com/ggml-org/llama.cpp/commit/16daf82ee2) | TheRock ROCm `10.3.0a20261110`, F16 KV, `-fa on`, `-sm tensor` (except 1x MI60 Inkling), `HIP_FORCE_DEV_KERNARG=1`, greedy; verified with `test-backend-ops` and logit-level KL-divergence. Full long-context & multi-user breakdown: [gfx906/README.md](gfx906/README.md#benchmarks--presets).*
 
 **Docs:** [Docker](docker/README.md) | [gfx906 Guide & Full Benchmarks](gfx906/README.md#benchmarks--presets) | [Server Presets](gfx906/server/models.ini) | [27B Journey](gfx906/27B-JOURNEY.md) | [Upstream README](README.llama.cpp.md)
 
