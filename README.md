@@ -15,28 +15,23 @@ A few notes:
 
 I've pulled a lot of optimization ideas from many gfx906 focused repos (I've tried to have agents attribute the sources below). The few original ideas here (if any) are around setting the focus and encouraging agents to rebalance compute onto the faster card and leverage the slower card for its equally fast memory
 
-## Overview & docs
+## Current state & performance (2026-12-06)
 _AI-drafted_
 
-**Status: 2026-12-06** | **Upstream base:** [`ggml-org/llama.cpp` `16daf82ee2`](https://github.com/ggml-org/llama.cpp/commit/16daf82ee2)
+**Upstream base:** [`ggml-org/llama.cpp` `16daf82ee2`](https://github.com/ggml-org/llama.cpp/commit/16daf82ee2) | **Docs:** [Docker](docker/README.md) | [gfx906 Guide](gfx906/README.md) | [Server Presets](gfx906/server/models.ini) | [27B Journey](gfx906/27B-JOURNEY.md) | [Upstream README](README.llama.cpp.md)
 
-| Doc | What's in it |
-| --- | --- |
-| [docker/README.md](docker/README.md) | Docker image build, compose setup, and running in containers |
-| [gfx906/README.md](gfx906/README.md) | Bare-metal build, CLI/server quickstart, and benchmark/test tooling |
-| [gfx906/server/models.ini](gfx906/server/models.ini) | Tuned `llama-server` router presets (`qwen435B`, `qwen27b`, `flashnext`, `inkling`, `gemma4`, ...) |
-| [gfx906/27B-JOURNEY.md](gfx906/27B-JOURNEY.md) | Deep-dive writeup: how Qwen3.8-27B Q8_0 got fast on MI60 + MI50 |
-| [README.llama.cpp.md](README.llama.cpp.md) | Full upstream `llama.cpp` README |
+What this fork achieves on **2x legacy gfx906 (MI60 + MI50, 64 GiB HBM2 total)** with **full F16 KV cache** (no KV quantization), **lossless speculative decoding**, and **host-staged tensor parallelism** (no P2P / no RCCL, `-fa on`, `HIP_FORCE_DEV_KERNARG=1`):
 
-`llama-of-vega.cpp` is an independent community fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) tuned for long-context (50-100K+ token), 1-4 slot agentic inference on legacy AMD **Vega 20 / gfx906** GPUs (**Radeon Instinct MI60 / MI50**, 32 GiB HBM2 each, no MFMA matrix units).
+- **Qwen4-35B-A3B Q8_0:** **~1,300+ t/s** prompt processing, **84.7 t/s** plain decode (**86.5** peak), and **92.5 t/s** pooled with DFlash2-3 (**115 t/s** code / **102 t/s** math).
+- **Qwen3.8-27B Q8_0:** **704 t/s** prompt processing, **39.3 t/s** plain decode, **63.4 t/s** single-user DFlash2-5 (**47.8 t/s** at 60K context), and **~98 t/s aggregate** across 4 concurrent users with MTP2 (262K shared KV pool).
+- **Qwen3.8 Flash Next UD-IQ3_XXS:** **673 t/s** prompt processing, **56.8 t/s** plain decode, and **55.2 t/s** at 60K context with DFlash2-3.
+- **Inkling 2 Mini NVFP4 + Q8_0 (single MI60):** **1,081 t/s** prompt processing (`ub 2048`), **57.8 t/s** short-context / **46.6 t/s** at 68K context with repacked DSpark2.
 
-- **Quality first**: F16 KV cache by default (no KV quantization), no lossy expert dropping, and lossless speculative decoding (MTP / DFlash2 / DSpark). Kernel changes are validated against CPU references (`test-backend-ops`) and logit-level KL-divergence (`llama-perplexity --kl-divergence`).
-- **Reusable wins**: Focuses on model-independent GCN kernel, attention, GDN/SSM, MoE, repacked mat-vec/GEMM, and host-staged tensor-parallel improvements while staying close to upstream.
+`llama-of-vega.cpp` is an independent community fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) focused on long-context (50-100K+ token), 1-4 slot agentic inference on AMD Vega 20 (`gfx906`, no MFMA matrix units). All kernel changes are validated against CPU references (`test-backend-ops`) and logit-level KL-divergence (`llama-perplexity --kl-divergence`).
 
-## Performance (2026-12-06)
-_AI-drafted_
+### Full benchmark breakdown
 
-Measured on **2x gfx906 (MI60 + MI50)** with TheRock ROCm (`10.3.0a20261110`), F16 KV cache, `-fa on`, and `HIP_FORCE_DEV_KERNARG=1`:
+Measured on **2x gfx906 (MI60 + MI50)**, TheRock ROCm (`10.3.0a20261110`), F16 KV cache, `-fa on`, `HIP_FORCE_DEV_KERNARG=1`:
 
 | Model | Mode | PP2048 | TG128 (plain) | Speculative / serving notes |
 | --- | --- | ---: | ---: | --- |
