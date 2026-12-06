@@ -96,6 +96,8 @@ struct server_model_meta {
         return status == SERVER_MODEL_STATUS_LOADED;
     }
 
+    int req_count = 0; // snapshot of active proxy requests for /models
+
     bool is_running() const {
         return status == SERVER_MODEL_STATUS_LOADED || status == SERVER_MODEL_STATUS_LOADING || status == SERVER_MODEL_STATUS_SLEEPING;
     }

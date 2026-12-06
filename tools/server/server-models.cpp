@@ -1143,7 +1143,9 @@ std::vector<server_model_meta> server_models::get_all_meta() {
     std::vector<server_model_meta> result;
     result.reserve(mapping.size());
     for (const auto & [name, inst] : mapping) {
-        result.push_back(inst.meta);
+        auto meta = inst.meta;
+        meta.req_count = inst.req_count;
+        result.push_back(std::move(meta));
     }
     return result;
 }
@@ -2228,9 +2230,13 @@ void server_models_routes::init_routes() {
                 continue; // cache model deduplicated by a preset
             }
             json status {
-                {"value",  server_model_status_to_string(meta.status)},
-                {"args",   meta.args},
+                {"value",           server_model_status_to_string(meta.status)},
+                {"args",            meta.args},
+                {"active_requests", meta.req_count},
             };
+            if (meta.last_used > 0) {
+                status["idle_ms"] = std::max<int64_t>(0, ggml_time_ms() - meta.last_used);
+            }
             if (!meta.preset.name.empty()) {
                 common_preset preset_copy = meta.preset;
                 unset_reserved_args(preset_copy, false);

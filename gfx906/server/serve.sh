@@ -15,6 +15,7 @@ elif [ -f "$HERE/env.local.sh" ]; then
 fi
 PRESET=${MODELS_PRESET:-$([ -f "$HERE/models.local.ini" ] && echo "$HERE/models.local.ini" || echo "$HERE/models.ini")}
 unset GGML_CUDA_TP_OVERLAP GGML_CUDA_FLASHNEXT_MOE
+export HIP_FORCE_DEV_KERNARG="${HIP_FORCE_DEV_KERNARG:-1}"
 exec "$BUILD/bin/llama-server" \
-  --models-preset "$PRESET" --models-max 1 \
+  --models-preset "$PRESET" --models-max 1 --no-models-autoload \
   --host "${HOST:-0.0.0.0}" --port "${PORT:-8080}" "$@"
