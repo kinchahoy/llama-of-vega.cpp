@@ -20,7 +20,7 @@ _AI-drafted_
 
 **Upstream base:** [`ggml-org/llama.cpp` `16daf82ee2`](https://github.com/ggml-org/llama.cpp/commit/16daf82ee2) | **Docs:** [Docker](docker/README.md) | [gfx906 Guide](gfx906/README.md) | [Server Presets](gfx906/server/models.ini) | [27B Journey](gfx906/27B-JOURNEY.md) | [Upstream README](README.llama.cpp.md)
 
-What this fork achieves on **2x legacy gfx906 (MI60 + MI50, 64 GiB HBM2 total)** with **full F16 KV cache** (no KV quantization), **lossless speculative decoding**, and **host-staged tensor parallelism** (no P2P / no RCCL, `-fa on`, `HIP_FORCE_DEV_KERNARG=1`):
+What this fork achieves on **2x legacy gfx906 (MI60 + MI50, 64 GiB HBM2 total, no tensor cores)** - without cutting quality corners (**Q8_0 weights** where they fit, **unquantized F16 KV cache**, **no expert dropping**, **lossless speculative decoding**, and **host-staged tensor parallelism** with no P2P/RCCL, `-fa on`, `HIP_FORCE_DEV_KERNARG=1`):
 
 - **Qwen4-35B-A3B Q8_0:** **~1,300+ t/s** prompt processing, **84.7 t/s** plain decode (**86.5** peak), and **92.5 t/s** pooled with DFlash2-3 (**115 t/s** code / **102 t/s** math).
 - **Qwen3.8-27B Q8_0:** **704 t/s** prompt processing, **39.3 t/s** plain decode, **63.4 t/s** single-user DFlash2-5 (**47.8 t/s** at 60K context), and **~98 t/s aggregate** across 4 concurrent users with MTP2 (262K shared KV pool).
