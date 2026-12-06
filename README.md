@@ -60,7 +60,7 @@ _AI-drafted_
   </tbody>
 </table>
 
-<sub><sup>1</sup> DFlash2 (Qwen4 up to 115 t/s on code). <sup>2</sup> DFlash2 measured at 60K context. <sup>3</sup> Repacked DSpark2. Settings: TheRock ROCm <code>10.3.0a20261110</code>, F16 KV, <code>-fa on</code>, <code>-sm tensor</code> (except 1x MI60 Inkling), <code>HIP_FORCE_DEV_KERNARG=1</code>, greedy; verified with <code>test-backend-ops</code> and logit-level KL-divergence.</sub>
+<sub><sup>1</sup> DFlash2 (Qwen4 up to 115 t/s on code). <sup>2</sup> DFlash2 measured at 60K context. <sup>3</sup> Repacked DSpark2. Settings: <code>d=0</code> unless noted, TheRock ROCm <code>10.3.0a20261110</code>, F16 KV, <code>-fa on</code>, <code>-sm tensor</code> (except 1x MI60 Inkling), <code>HIP_FORCE_DEV_KERNARG=1</code>, greedy; verified with <code>test-backend-ops</code> and logit-level KL-divergence.</sub>
 
 **Docs:** [Docker](docker/README.md) | [gfx906 Guide & Full Benchmarks](gfx906/README.md#benchmarks--presets) | [Server Presets](gfx906/server/models.ini) | [27B Journey](gfx906/27B-JOURNEY.md) | [Upstream README](README.llama.cpp.md)
 
