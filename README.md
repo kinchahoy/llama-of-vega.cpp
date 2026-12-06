@@ -18,43 +18,19 @@ I've pulled a lot of optimization ideas from many gfx906 focused repos (I've tri
 ## Current state & performance (2026-12-06)
 _AI-drafted_
 
-**Upstream base:** [`ggml-org/llama.cpp` `16daf82ee2`](https://github.com/ggml-org/llama.cpp/commit/16daf82ee2) | **Docs:** [Docker](docker/README.md) | [gfx906 Guide](gfx906/README.md) | [Server Presets](gfx906/server/models.ini) | [27B Journey](gfx906/27B-JOURNEY.md) | [Upstream README](README.llama.cpp.md)
+**Upstream:** [`ggml-org/llama.cpp` `16daf82ee2`](https://github.com/ggml-org/llama.cpp/commit/16daf82ee2) | **Docs:** [Docker](docker/README.md) | [gfx906 Guide](gfx906/README.md) | [Server Presets](gfx906/server/models.ini) | [27B Journey](gfx906/27B-JOURNEY.md) | [Upstream README](README.llama.cpp.md)
 
-What this fork achieves on **2x legacy gfx906 (MI60 + MI50, 64 GiB HBM2 total, no tensor cores)** - without cutting quality corners (**Q8_0 weights** where they fit, **unquantized F16 KV cache**, **no expert dropping**, **lossless speculative decoding**, and **host-staged tensor parallelism** with no P2P/RCCL, `-fa on`, `HIP_FORCE_DEV_KERNARG=1`):
+Measured on **2x MI60 + MI50 (64 GiB HBM2, no tensor cores, no P2P/RCCL)** with **unquantized F16 KV**, **no expert dropping**, and **lossless speculative decoding**:
 
-- **Qwen4-35B-A3B Q8_0:** **~1,300+ t/s** prompt processing, **84.7 t/s** plain decode (**86.5** peak), and **92.5 t/s** pooled with DFlash2-3 (**115 t/s** code / **102 t/s** math).
-- **Qwen3.8-27B Q8_0:** **704 t/s** prompt processing, **39.3 t/s** plain decode, **63.4 t/s** single-user DFlash2-5 (**47.8 t/s** at 60K context), and **~98 t/s aggregate** across 4 concurrent users with MTP2 (262K shared KV pool).
-- **Qwen3.8 Flash Next UD-IQ3_XXS:** **673 t/s** prompt processing, **56.8 t/s** plain decode, and **55.2 t/s** at 60K context with DFlash2-3.
-- **Inkling 2 Mini NVFP4 + Q8_0 (single MI60):** **1,081 t/s** prompt processing (`ub 2048`), **57.8 t/s** short-context / **46.6 t/s** at 68K context with repacked DSpark2.
+| Model | Weights / KV | Prompt (PP2048) | Plain TG | Speculative / Multi-user | Notes |
+| --- | --- | ---: | ---: | --- | --- |
+| **Qwen4-35B-A3B** | **Q8_0** / F16 | **~1,300+ t/s** | **84.7 t/s** (86.5 peak) | **92.5 t/s** DFlash2-3 (**115** code / **102** math) | 2x GPU TP; 75.3 t/s plain @ 8K ctx; preset `qwen435B` |
+| **Qwen3.8-27B** | **Q8_0** / F16 | **704 t/s** | **39.3 t/s** | **63.4 t/s** DFlash2-5 / **~98 t/s** 4-user MTP2 | 2x GPU TP; 47.8 t/s @ 60K (DFlash2), 37.6 @ 100K in 262K pool; `qwen27b`, `qwen27b-dflash` |
+| **Qwen3.8 Flash Next** | **UD-IQ3_XXS** / F16 | **673 t/s** | **56.8 t/s** | **55.2 t/s** @ 60K (DFlash2-3) / **~41 t/s** 4-user | 2x GPU TP; Q8_0 draft on MI50; 131K pool plain; `flashnext`, `flashnext-long` |
+| **Inkling 2 Mini** | **NVFP4 + Q8_0** / F16 | **1,081 t/s** | **47.0 t/s** | **57.8 t/s** DSpark2 (**46.6** @ 68K) | **Single MI60** (`ub 2048` PP, 836 @ `ub 512`), 262K / 4 slots; `inkling` |
+| **Gemma 4 31B-it** | **Q8_0** / F16 | **~600 t/s** | **~33 t/s** | MTP2, up to 3 slots (235K pool) | 2x GPU TP; `gemma4`, `gemma4-mtp` |
 
-`llama-of-vega.cpp` is an independent community fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) focused on long-context (50-100K+ token), 1-4 slot agentic inference on AMD Vega 20 (`gfx906`, no MFMA matrix units). All kernel changes are validated against CPU references (`test-backend-ops`) and logit-level KL-divergence (`llama-perplexity --kl-divergence`).
-
-### Full benchmark breakdown
-
-Measured on **2x gfx906 (MI60 + MI50)**, TheRock ROCm (`10.3.0a20261110`), F16 KV cache, `-fa on`, `HIP_FORCE_DEV_KERNARG=1`:
-
-| Model | Mode | PP2048 | TG128 (plain) | Speculative / serving notes |
-| --- | --- | ---: | ---: | --- |
-| **Qwen4-35B-A3B Q8_0** | 2 GPUs, `-sm tensor`, `ub 512` | **~1,288-1,349** | **84.7** (**86.5** peak) | 75.3 t/s @ 8K ctx; DFlash2-3 pooled **92.5 t/s** (115.1 code / 101.7 math) |
-| **Qwen3.8-27B Q8_0** | 2 GPUs, `-sm tensor`, `ub 2048` | **704.0** | **39.3** | MTP2 ~56-61 t/s (4 users ~98 total); DFlash2-5 **63.4** short / **47.8** @ 60K |
-| **Qwen3.8 Flash Next UD-IQ3_XXS** | 2 GPUs, `-sm tensor`, `ub 512` | **672.8** | **56.8** | DFlash2-3 **53.6** short / **55.2** @ 60K (Q8_0 draft on ROCm1) |
-| **Inkling 2 Mini NVFP4 + Q8_0** | 1 GPU (MI60), `ub 512` (`ub 2048`) | **835.7** (1081) | **47.0** | DSpark2 (repacked) **57.8** short / **46.6** @ 68K (+36% vs plain) |
-
-### Server presets ([gfx906/server/models.ini](gfx906/server/models.ini))
-
-Generation t/s with F16 KV (greedy unless noted). Each preset's context size is one unified KV pool shared across slots; while one slot prefills a long prompt, other slots wait until it finishes.
-
-| Preset | Model & mode | 1 user (short) | 1 user (long ctx) | Multi-user |
-| --- | --- | ---: | ---: | --- |
-| `qwen435B` | Qwen4-35B-A3B Q8_0, DFlash2-3, 65K / 1 slot | **~92.5** (up to 115 code) | 75.3 @ 8K (plain) | 1 slot |
-| `qwen27b` | Qwen3.8-27B Q8_0, MTP2, 262K / 4 slots | **56-61** | **37.6** @ 100K | 2 users ~39 ea; 4 users ~23 ea (**~98 total**) |
-| `qwen27b-dflash` | Qwen3.8-27B Q8_0, DFlash2-5, 131K / 1 slot | **63.4** | **47.8** @ 60K | 1 slot |
-| `flashnext` | Flash Next UD-IQ3_XXS, DFlash2-3, 90K / 1 slot | **53.6** | **55.2** @ 60K | 1 slot |
-| `flashnext-long` | Flash Next UD-IQ3_XXS, plain, 131K / 4 slots | ~48 | ~29 @ 120K | 4 users ~41 total |
-| `inkling` | Inkling 2 Mini NVFP4+Q8_0, DSpark2, 262K / 4 slots (ROCm0) | **57.8** (47.4 @ T=1.0) | **46.6** @ 68K | 4 slots on 1 GPU |
-| `gemma4` / `gemma4-mtp` | Gemma 4 31B-it Q8_0, plain or MTP2 | ~33 (plain) | - | up to 3 slots (`gemma4-mtp`) |
-
-Additional presets (`qwen27b-xhigh`, `qwen27b-no-reasoning`, `gpt-oss-120b`) are also defined in [gfx906/server/models.ini](gfx906/server/models.ini).
+*Settings: TheRock ROCm `10.3.0a20261110`, `-fa on`, `-sm tensor` (except single-GPU Inkling), `HIP_FORCE_DEV_KERNARG=1`. Greedy decoding unless noted; all kernel changes verified against CPU references (`test-backend-ops`) and logit-level KL-divergence. Server presets live in [gfx906/server/models.ini](gfx906/server/models.ini) (each preset's context is one unified KV pool shared across slots; also includes `qwen27b-xhigh`, `qwen27b-no-reasoning`, `gpt-oss-120b`).*
 
 ## Quick start
 _AI-drafted_
