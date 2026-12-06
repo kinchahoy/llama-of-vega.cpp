@@ -18,19 +18,19 @@ I've pulled a lot of optimization ideas from many gfx906 focused repos (I've tri
 ## Current state & performance (2026-12-06)
 _AI-drafted_
 
-**Upstream:** [`ggml-org/llama.cpp` `16daf82ee2`](https://github.com/ggml-org/llama.cpp/commit/16daf82ee2) | **Docs:** [Docker](docker/README.md) | [gfx906 Guide](gfx906/README.md) | [Server Presets](gfx906/server/models.ini) | [27B Journey](gfx906/27B-JOURNEY.md) | [Upstream README](README.llama.cpp.md)
+**Upstream:** [`ggml-org/llama.cpp@16daf82ee2`](https://github.com/ggml-org/llama.cpp/commit/16daf82ee2) | **Docs:** [Docker](docker/README.md) | [gfx906 Guide](gfx906/README.md) | [Server Presets](gfx906/server/models.ini) | [27B Journey](gfx906/27B-JOURNEY.md) | [Upstream README](README.llama.cpp.md)
 
-Measured on **2x MI60 + MI50 (64 GiB HBM2, no tensor cores, no P2P/RCCL)** with **unquantized F16 KV**, **no expert dropping**, and **lossless speculative decoding**:
+> **2x MI60 + MI50 (64 GiB HBM2, no tensor cores, no P2P/RCCL) | Unquantized F16 KV | Lossless speculative decoding | No expert dropping**
 
-| Model | Weights / KV | Prompt (PP2048) | Plain TG | vs Upstream | Speculative / Long-ctx / Multi-user |
-| --- | --- | ---: | ---: | --- | --- |
-| **Qwen4-35B-A3B** | **Q8_0** / F16 | **~1,300+ t/s** | **84.7 t/s** (86.5 peak) | **+25% PP / +21% TG** | **92.5 t/s** DFlash2-3 (**115** code / **102** math); 75.3 plain @ 8K (`qwen435B`) |
-| **Qwen3.8-27B** | **Q8_0** / F16 | **704 t/s** | **39.3 t/s** | **+57% PP / +20% TG** | **63.4 t/s** DFlash2-5 (**47.8** @ 60K); **~98 t/s** 4-user MTP2 in 262K pool (`qwen27b`) |
-| **Qwen3.8 Flash Next** | **UD-IQ3_XXS** / F16 | **673 t/s** | **56.8 t/s** | **>2x PP / ~+45% TG** | **55.2 t/s** @ 60K (DFlash2-3); **~41 t/s** 4-user in 131K pool (`flashnext`) |
-| **Inkling 2 Mini** *(1x MI60)* | **NVFP4 + Q8_0** / F16 | **1,081 t/s** | **47.0 t/s** | **+70% PP / +54% TG** | **57.8 t/s** DSpark2 (**46.6** @ 68K); 262K / 4 slots on 1 GPU (`inkling`) |
-| **Gemma 4 31B-it** | **Q8_0** / F16 | **~600 t/s** | **~33 t/s** | - | MTP2, up to 3 slots in 235K pool (`gemma4`, `gemma4-mtp`) |
+| Model | Quant | Prompt (PP2048) | Plain TG | Best Serving TG | vs Upstream |
+| --- | --- | ---: | ---: | ---: | --- |
+| **Qwen4-35B-A3B** | **Q8_0** | **~1,300+ t/s** | **84.7 t/s** | **92.5 t/s** (115 code, DFlash2) | **+25% PP / +21% TG** |
+| **Qwen3.8-27B** | **Q8_0** | **704 t/s** | **39.3 t/s** | **63.4 t/s** (DFlash2) / **98** 4-user | **+57% PP / +20% TG** |
+| **Qwen3.8 Flash Next** | **UD-IQ3_XXS** | **673 t/s** | **56.8 t/s** | **55.2 t/s** @ 60K (DFlash2) | **>2x PP / ~+45% TG** |
+| **Inkling 2 Mini** *(1x MI60)* | **NVFP4 + Q8_0** | **1,081 t/s** | **47.0 t/s** | **57.8 t/s** (DSpark2) | **+70% PP / +54% TG** |
+| **Gemma 4 31B-it** | **Q8_0** | **~600 t/s** | **~33 t/s** | MTP2 (up to 3 slots) | - |
 
-*Settings: TheRock ROCm `10.3.0a20261110`, `-fa on`, `-sm tensor` (except single-GPU Inkling), `HIP_FORCE_DEV_KERNARG=1`. Greedy decoding unless noted; all kernel changes verified against CPU references (`test-backend-ops`) and logit-level KL-divergence. Server presets live in [gfx906/server/models.ini](gfx906/server/models.ini) (each preset's context is one unified KV pool shared across slots; also includes `qwen27b-xhigh`, `qwen27b-no-reasoning`, `gpt-oss-120b`).*
+*TheRock ROCm `10.3.0a20261110`, F16 KV, `-fa on`, `-sm tensor` (except single-GPU Inkling), `HIP_FORCE_DEV_KERNARG=1`, greedy decoding; kernel changes verified with `test-backend-ops` and logit-level KL-divergence. Full long-context (60-120K), multi-user, and per-preset breakdown: [gfx906/README.md](gfx906/README.md#benchmarks--presets).*
 
 ## Quick start
 _AI-drafted_

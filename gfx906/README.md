@@ -34,6 +34,22 @@ HIP_FORCE_DEV_KERNARG=1 ./build-current/bin/llama-cli \
 gfx906/server/serve.sh
 ```
 
+## Benchmarks & presets
+
+Detailed server-preset measurements on **2x gfx906 (MI60 + MI50)**, F16 KV cache, `-fa on`, `HIP_FORCE_DEV_KERNARG=1` (greedy unless noted). Context size in [server/models.ini](server/models.ini) is one unified KV pool shared across slots; while one slot prefills a long prompt, other slots wait until it finishes.
+
+| Preset (`models.ini`) | Model & mode | 1 user (short) | 1 user (long ctx) | Multi-user |
+| --- | --- | ---: | ---: | --- |
+| `qwen435B` | Qwen4-35B-A3B Q8_0, DFlash2-3, 65K / 1 slot | **92.5** (115 code / 102 math) | 75.3 @ 8K (plain) | 1 slot |
+| `qwen27b` | Qwen3.8-27B Q8_0, MTP2, 262K / 4 slots | **56-61** | **37.6** @ 100K | 2 users ~39 ea; 4 users ~23 ea (**~98 total**) |
+| `qwen27b-dflash` | Qwen3.8-27B Q8_0, DFlash2-5, 131K / 1 slot | **63.4** | **47.8** @ 60K | 1 slot |
+| `flashnext` | Flash Next UD-IQ3_XXS, DFlash2-3, 90K / 1 slot | **53.6** | **55.2** @ 60K | 1 slot |
+| `flashnext-long` | Flash Next UD-IQ3_XXS, plain, 131K / 4 slots | ~48 | ~29 @ 120K | 4 users ~41 total |
+| `inkling` | Inkling 2 Mini NVFP4+Q8_0, DSpark2, 262K / 4 slots (ROCm0) | **57.8** (47.4 @ T=1.0) | **46.6** @ 68K | 4 slots on 1 GPU |
+| `gemma4` / `gemma4-mtp` | Gemma 4 31B-it Q8_0, plain or MTP2 | ~33 (plain) | - | up to 3 slots in 235K pool |
+
+Additional presets in [server/models.ini](server/models.ini): `qwen27b-xhigh`, `qwen27b-no-reasoning`, `gpt-oss-120b`.
+
 ## Directory map
 
 | Path | Purpose |
