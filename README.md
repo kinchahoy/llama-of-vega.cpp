@@ -18,7 +18,8 @@ I've pulled a lot of optimization ideas from many gfx906 focused repos (I've tri
 ## Current state & performance (2026-12-06)
 _AI-drafted_
 
-> **64 GiB VRAM 2x gfx906 (MI60 + MI50) performance with: All experts retained, no KV cache quantization, lossless spec decoding**
+> [!NOTE]
+> **64 GiB VRAM 2x gfx906 (MI60 + MI50) performance @ All experts retained, no KV cache quantization, lossless spec decoding**
 
 | Model | Quant | Prompt (PP2048) | Plain TG | Best Serving TG | vs Upstream |
 | --- | --- | ---: | ---: | ---: | --- |
