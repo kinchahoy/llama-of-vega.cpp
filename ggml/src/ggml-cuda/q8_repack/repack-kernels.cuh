@@ -4,7 +4,9 @@
 // #if defined(GGML_USE_HIP) && defined(__gfx906__) bodies; elsewhere NO_DEVICE_CODE stubs.
 #pragma once
 
-#include "../common.cuh"
+#include "../common-context.cuh"
+#include "../common-math.cuh"
+#include "../common-reduce.cuh"
 #include "../mmq.cuh"
 #include "../unary.cuh"
 #include "repack-common.cuh"

@@ -1,5 +1,5 @@
 #pragma once
-#include "common.cuh"
+#include "common-context.cuh"
 #include "ggml.h"
 
 // Definition is in gated_delta_net_chunk.cu

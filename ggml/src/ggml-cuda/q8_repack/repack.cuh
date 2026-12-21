@@ -1,7 +1,8 @@
 // Public API for the Q8_0 repacked-weight matmul path.
 #pragma once
 
-#include "../common.cuh"
+#include "../common-context.cuh"
+#include "../mm.cuh"
 
 #if defined(GGML_USE_MUSA)
 

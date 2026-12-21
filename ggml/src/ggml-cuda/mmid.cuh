@@ -1,6 +1,8 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-context.cuh"
+
+#include <algorithm>
 
 struct ggml_cuda_mm_id_tile_spec {
     int32_t expert;
@@ -14,19 +16,33 @@ static_assert(sizeof(ggml_cuda_mm_id_tile_spec) == 16, "bad ggml_cuda_mm_id_tile
 // whether the cuBLAS fallback of mul_mat_id should sort the ids on the device instead of on the host
 bool ggml_cuda_mm_ids_device_sort_supported(int n_experts, int n_tokens, int n_expert_used);
 
+// The min picks the one-tile-per-column layout when it uses no more tiles than seam + expert tiles, see mm_ids_helper.
+static inline int64_t ggml_cuda_mm_ids_n_tiles(const int64_t n_experts, const int64_t ne_get_rows, const int64_t tile_width) {
+    return std::min(ne_get_rows, (ne_get_rows + tile_width - 1) / tile_width + n_experts);
+}
+
+static inline bool ggml_cuda_mm_ids_tiles_by_col(const int64_t n_experts, const int64_t ne_get_rows, const int64_t tile_width) {
+    return ggml_cuda_mm_ids_n_tiles(n_experts, ne_get_rows, tile_width) == ne_get_rows;
+}
+
+// dst has the type type_dst, the dst strides are in units of its values
 void ggml_cuda_launch_mm_ids_helper(
         ggml_cuda_pool & pool,
         const int32_t * __restrict__ ids,
         int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
         const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y, const int tile_width,
-        const int si1, const int sis1, const bool write_inverse, cudaStream_t stream);
+        const int si1, const int sis1, const bool write_inverse,
+        void * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, const ggml_type type_dst,
+        cudaStream_t stream);
 
 // Writes per-expert bounds instead of tiles: expert e owns compact columns [expert_bounds[e], expert_bounds[e+1]).
+// Slots with id -1 get no column and their dst rows are zeroed.
 void ggml_cuda_launch_mm_ids_helper(
         ggml_cuda_pool & pool,
         const int32_t * __restrict__ ids, int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, int32_t * __restrict__ expert_bounds,
         const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y,
-        const int si1, const int sis1, const bool write_inverse, cudaStream_t stream);
+        const int si1, const int sis1, const bool write_inverse,
+        float * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream);
 
 // cuBLAS fallback: the counting sort, whatever the shape; the bounds of expert i are expert_bounds[i:i+1]
 void ggml_cuda_launch_mm_ids_sort(

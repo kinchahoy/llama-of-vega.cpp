@@ -1,4 +1,5 @@
 #include "res-mix.cuh"
+#include "common-reduce.cuh"
 
 #define RES_MIX_BLOCK_SMALL 256
 #define RES_MIX_MAX_STATES (GGML_MAX_SRC - 1)

@@ -1,4 +1,5 @@
 #include "loop-ctrl.cuh"
+#include "common-reduce.cuh"
 
 #define LOOP_CTRL_BLOCK 256
 

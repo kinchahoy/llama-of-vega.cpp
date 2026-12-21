@@ -1,4 +1,7 @@
-#include "common.cuh"
+#include "common-context.cuh"
+#include "common-reduce.cuh"
+#include "common-fastdiv.cuh"
+#include "convert.cuh"
 #include "mmid.cuh"
 
 // To reduce shared memory use, store "it" and "iex_used" with 22/10 bits each.
@@ -35,9 +38,9 @@ static __device__ __forceinline__ void mm_ids_warp_sync() {
 template <bool increment_nex_prev, bool write_to_store>
 static __device__ __forceinline__ void check_experts(
         mm_ids_helper_store * store, int & nex_prev, int & it_compact,
-        const int expert, const int it, const int iex, const int expert_found) {
+        const int expert, const int it, const int iex, const int expert_found, const bool skip_neg) {
     if (increment_nex_prev) {
-        nex_prev += expert_found < expert;
+        nex_prev += expert_found < expert && (!skip_neg || expert_found >= 0);
     }
 
     if (write_to_store) {
@@ -72,28 +75,55 @@ static __device__ __forceinline__ void dump_store(
         }
     }
     n_dumped += it_compact;
+    ggml_cuda_syncwarp(); // the caller refills the store after this
 }
 
 constexpr int n_unroll = 4; // Manually unroll this many loop iterations for better performance.
 
-// Helper function for mul_mat_id, converts ids to a more convenient format.
+// Helper function for mul_mat_id, converts ids to a more convenient format and zeroes the dst rows of the skipped slots.
 // ids_src1 describes how to permute the flattened column indices of src1 in order to get a compact src1 tensor sorted by expert.
 // ids_dst describes the same mapping but for the dst tensor.
-// The first (n_tokens*n_expert_used + J - 1) / tile_width elements of tile_spec contain the specication for
-//   matrix multiplication tiles at token positions which are exactly divided by tile_width.
-// Additionally the following n_expert elements of tile_spec may contain additional tiles that fall between these seams.
-template <int n_expert_used_template>
+// tile_spec has (n_tokens*n_expert_used + tile_width - 1) / tile_width + n_experts matrix multiplication tiles in column order,
+//   so the tiles of each expert are next to each other. The tiles of the skipped slots (id -1) are empty and come first.
+// With tiles_by_col tile_spec instead has n_tokens*n_expert_used elements, element i is the tile that starts at column i or an empty tile.
+template <int n_expert_used_template, ggml_type type_dst>
 __launch_bounds__(ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mm_ids_helper(
         const int32_t * __restrict__ ids,
         int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
         int32_t * __restrict__ expert_bounds,
         const int n_tokens, const int n_expert_used_var, const int nchannels_y, const uint3 tile_width,
-        const int si1, const int sis1, const bool write_inverse, const int ne_store) {
+        const int si1, const int sis1, const bool write_inverse, const int ne_store, const bool tiles_by_col,
+        ggml_cuda_float_type_t<type_dst> * __restrict__ dst, const int n_experts, const int nrows, const int64_t stride_channel_dst,
+        const int64_t stride_col_dst) {
+    typedef ggml_cuda_float_type_t<type_dst> dst_t;
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     const int n_expert_used = n_expert_used_template == 0 ? n_expert_used_var : n_expert_used_template;
 
-    const int expert = blockIdx.x; // The expert this CUDA block handles.
+    // The blocks after the expert blocks zero the dst rows of the skipped slots (id -1), the tokens are dealt out to them in turn.
+    if (int(blockIdx.x) > n_experts) {
+        const int nblocks = gridDim.x - n_experts - 1;
+        for (int it = blockIdx.x - n_experts - 1; it < n_tokens; it += nblocks) {
+            for (int iex = 0; iex < n_expert_used; ++iex) {
+                if (ids[it*si1 + iex] >= 0) {
+                    continue;
+                }
+                dst_t * dst_row = dst + it*stride_col_dst + iex*stride_channel_dst;
+                for (int i = threadIdx.x; i < nrows; i += blockDim.x) {
+                    dst_row[i] = ggml_cuda_cast<dst_t>(0.0f);
+                }
+            }
+        }
+        return;
+    }
+
+    // The expert this CUDA block handles, the block after the last expert takes the skipped slots so that they have valid indices.
+    const int expert = int(blockIdx.x) == n_experts ? -1 : int(blockIdx.x);
+    // the bounds mode has no columns for the skipped slots, bounds[0] is 0
+    const bool skip_neg = tile_spec == nullptr;
+    if (skip_neg && expert < 0) {
+        return;
+    }
 
     extern __shared__ char data_mm_ids_helper[];
     mm_ids_helper_store * store = (mm_ids_helper_store *) data_mm_ids_helper;
@@ -118,7 +148,7 @@ static __global__ void mm_ids_helper(
                 constexpr bool increment_nex_prev = true;
                 constexpr bool write_to_store     = true;
                 check_experts<increment_nex_prev, write_to_store>
-                    (store, nex_prev, it_compact, expert, it, iex, expert_found);
+                    (store, nex_prev, it_compact, expert, it, iex, expert_found, skip_neg);
             }
         }
         int it_dumped = it;
@@ -130,7 +160,7 @@ static __global__ void mm_ids_helper(
                 constexpr bool increment_nex_prev = true;
                 constexpr bool write_to_store     = false;
                 check_experts<increment_nex_prev, write_to_store>
-                    (store, nex_prev, it_compact, expert, it, iex, expert_found);
+                    (store, nex_prev, it_compact, expert, it, iex, expert_found, skip_neg);
             }
         }
 
@@ -147,7 +177,7 @@ static __global__ void mm_ids_helper(
                 constexpr bool increment_nex_prev = false;
                 constexpr bool write_to_store     = true;
                 check_experts<increment_nex_prev, write_to_store>
-                    (store, nex_prev, it_compact, expert, it, iex, expert_found);
+                    (store, nex_prev, it_compact, expert, it, iex, expert_found, skip_neg);
                 if (it_compact + max(warp_size, n_expert_used) >= ne_store) {
                     ggml_cuda_syncwarp();
                     dump_store(ids_src1, ids_dst, n_expert_used, nchannels_y, sis1, write_inverse, store, nex_prev, n_dumped, it_compact);
@@ -177,7 +207,7 @@ static __global__ void mm_ids_helper(
                 constexpr bool increment_nex_prev = true;
                 constexpr bool write_to_store     = true;
                 check_experts<increment_nex_prev, write_to_store>
-                    (store, nex_prev, it_compact, expert, it, iex, expert_found);
+                    (store, nex_prev, it_compact, expert, it, iex, expert_found, skip_neg);
             }
         }
         int it0_dumped = it0;
@@ -191,7 +221,7 @@ static __global__ void mm_ids_helper(
                 constexpr bool increment_nex_prev = true;
                 constexpr bool write_to_store     = false;
                 check_experts<increment_nex_prev, write_to_store>
-                    (store, nex_prev, it_compact, expert, it, iex, expert_found);
+                    (store, nex_prev, it_compact, expert, it, iex, expert_found, skip_neg);
             }
         }
 
@@ -210,7 +240,7 @@ static __global__ void mm_ids_helper(
                 constexpr bool increment_nex_prev = false;
                 constexpr bool write_to_store     = true;
                 check_experts<increment_nex_prev, write_to_store>
-                    (store, nex_prev, it_compact, expert, it, iex, expert_found);
+                    (store, nex_prev, it_compact, expert, it, iex, expert_found, skip_neg);
                 if (it_compact + warp_size >= ne_store) {
                     ggml_cuda_syncwarp();
                     dump_store(ids_src1, ids_dst, n_expert_used, nchannels_y, sis1, write_inverse, store, nex_prev, n_dumped, it_compact);
@@ -224,17 +254,27 @@ static __global__ void mm_ids_helper(
         }
     }
 
-    if (threadIdx.x != 0) {
-        return;
-    }
-
-    if (expert_bounds) {
+    if (expert_bounds && expert >= 0 && threadIdx.x == 0) {
         expert_bounds[expert] = nex_prev;
-        if (expert == int(gridDim.x) - 1) {
-            expert_bounds[gridDim.x] = nex_prev + n_dumped;
+        if (expert == n_experts - 1) {
+            expert_bounds[n_experts] = nex_prev + n_dumped;
         }
     }
     if (!tile_spec) {
+        return;
+    }
+
+    if (tiles_by_col) {
+        // Every tile_width-th column of an expert starts a tile, counted from its first column. The other columns and the skipped slots get empty tiles.
+        for (int i = threadIdx.x; i < n_dumped; i += warp_size) {
+            const int col      = nex_prev + i;
+            const int col_high = expert >= 0 && fastmodulo(i, tile_width) == 0 ? min(col + int(tile_width.z), nex_prev + n_dumped) : col;
+            tile_spec[col] = {expert, col, col_high, /*padding =*/ 0};
+        }
+        return;
+    }
+
+    if (threadIdx.x != 0) {
         return;
     }
 
@@ -242,56 +282,75 @@ static __global__ void mm_ids_helper(
     int col_high = nex_prev + min(int(tile_width.z), n_dumped);
 
     // The while loop covers all tiles at the seams containing the column with % tile_width == 0.
-    while (col_high > fastdiv(col_low + tile_width.z - 1, tile_width) * tile_width.z) {
-        tile_spec[fastdiv(col_low + tile_width.z - 1, tile_width)]
-            = {expert, col_low, col_high, /*padding =*/ 0};
+    // The tiles of the skipped slots are empty, no matrix multiplication is done for them.
+    while (col_high > int(fastdiv(col_low + tile_width.z - 1, tile_width) * tile_width.z)) {
+        tile_spec[fastdiv(col_low + tile_width.z - 1, tile_width) + max(expert, 0)]
+            = {expert, col_low, expert < 0 ? col_low : col_high, /*padding =*/ 0};
 
         col_low  = col_high;
         col_high = min(col_high + int(tile_width.z), nex_prev + n_dumped);
     }
 
+    if (expert < 0) {
+        return;
+    }
+
     // Finally, at most one extra tile_spec between the seams per expert.
-    tile_spec[fastdiv(n_tokens*n_expert_used + tile_width.z - 1, tile_width) + expert]
+    tile_spec[fastdiv(nex_prev + n_dumped + tile_width.z - 1, tile_width) + expert]
         = {expert, col_low, col_high, /*padding =*/ 0};
 }
 
-template <int n_expert_used_template>
+template <int n_expert_used_template, ggml_type type_dst>
 static void launch_mm_ids_helper(
         const int32_t * __restrict__ ids,
         int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
         int32_t * __restrict__ expert_bounds,
         const int n_experts, const int n_tokens, const int n_expert_used_var, const int nchannels_y, const int tile_width,
-        const int si1, const int sis1, const bool write_inverse, cudaStream_t stream) {
+        const int si1, const int sis1, const bool write_inverse,
+        ggml_cuda_float_type_t<type_dst> * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst,
+        cudaStream_t stream) {
     GGML_ASSERT(n_tokens          < (1 << 22) && "too few bits in mm_ids_helper_store");
     GGML_ASSERT(n_expert_used_var < (1 << 10) && "too few bits in mm_ids_helper_store");
 
     const int id = ggml_cuda_get_device();
     const int warp_size = ggml_cuda_info().devices[id].warp_size;
     const size_t smpbo = ggml_cuda_info().devices[id].smpbo;
-    CUDA_SET_SHARED_MEMORY_LIMIT(mm_ids_helper<n_expert_used_template>, smpbo);
+    CUDA_SET_SHARED_MEMORY_LIMIT((mm_ids_helper<n_expert_used_template, type_dst>), smpbo);
 
     const uint3 tile_width_fd = init_fastdiv_values(tile_width);
 
-    const dim3 num_blocks(n_experts, 1, 1);
+    // at most one zeroing block per SM, beyond that a block takes several tokens
+    const int nblocks_zero = dst ? std::min(n_tokens, ggml_cuda_info().devices[id].nsm) : 0;
+    const dim3 num_blocks(n_experts + 1 + nblocks_zero, 1, 1);
     const dim3 block_size(warp_size, 1, 1);
     const size_t ne_shared_pad = n_expert_used_template == 0 ? std::max(n_expert_used_var, warp_size) : n_unroll*warp_size;
     const size_t nbytes_store_core = std::min(smpbo - ne_shared_pad * sizeof(mm_ids_helper_store), n_tokens * sizeof(mm_ids_helper_store));
     const size_t nbytes_shared = nbytes_store_core + ne_shared_pad * sizeof(mm_ids_helper_store);
     const size_t ne_store = nbytes_shared / sizeof(mm_ids_helper_store);
-    mm_ids_helper<n_expert_used_template><<<num_blocks, block_size, nbytes_shared, stream>>>
-        (ids, ids_src1, ids_dst, tile_spec, expert_bounds, n_tokens, n_expert_used_var, nchannels_y, tile_width_fd, si1, sis1, write_inverse, ne_store);
+    const bool tiles_by_col = tile_spec && ggml_cuda_mm_ids_tiles_by_col(n_experts, int64_t(n_tokens)*n_expert_used_var, tile_width);
+    mm_ids_helper<n_expert_used_template, type_dst><<<num_blocks, block_size, nbytes_shared, stream>>>
+        (ids, ids_src1, ids_dst, tile_spec, expert_bounds, n_tokens, n_expert_used_var, nchannels_y, tile_width_fd, si1, sis1, write_inverse, ne_store, tiles_by_col,
+         dst, n_experts, nrows, stride_channel_dst, stride_col_dst);
 }
 
 // Stable counting sort: the same mapping as mm_ids_helper, with work proportional to the number of assignments instead of n_experts*n_tokens.
 
 #define MM_IDS_SCAN_BLOCK 256
 
+// bucket of an expert id, -1 if the id is not counted. With bias the ids -1 take bucket 0 in front of the experts.
+static __device__ __forceinline__ int mm_ids_bucket(const int e, const int n_buckets, const int bias) {
+    if (e < 0) {
+        return bias - 1;
+    }
+    return e + bias < n_buckets ? e + bias : -1;
+}
+
 // per-block histogram over experts, block w owns tokens [w*tpb, min((w+1)*tpb, n_tokens))
 template <int n_expert_used_template>
 static __global__ void mm_ids_hist(
         const int32_t * __restrict__ ids, int32_t * __restrict__ hist,
         const int n_experts, const int n_tokens, const int n_expert_used_var, const int si1,
-        const int tpb, const int W) {
+        const int tpb, const int W, const int bias) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     const int n_expert_used = n_expert_used_template == 0 ? n_expert_used_var : n_expert_used_template;
 
@@ -311,10 +370,10 @@ static __global__ void mm_ids_hist(
     for (int p = threadIdx.x; p < npairs; p += warp_size) {
         const int itl = p / n_expert_used;
         const int iex = p - itl*n_expert_used;
-        const int expert_used = ids[(size_t)(it0 + itl)*si1 + iex];
+        const int bucket = mm_ids_bucket(ids[(size_t)(it0 + itl)*si1 + iex], n_experts, bias);
         // skip out of range ids: expert_bounds[n_experts] then comes out short, which mm_ids_expert_prefix checks
-        if (expert_used >= 0 && expert_used < n_experts) {
-            atomicAdd(&counts[expert_used], 1);
+        if (bucket >= 0) {
+            atomicAdd(&counts[bucket], 1);
         }
     }
     mm_ids_warp_sync();
@@ -421,7 +480,7 @@ static __global__ void mm_ids_scatter(
         const int32_t * __restrict__ ids, int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst,
         const int32_t * __restrict__ expert_bounds, const int32_t * __restrict__ hist,
         const int n_experts, const int n_tokens, const int n_expert_used_var, const int nchannels_y,
-        const int si1, const int sis1, const bool write_inverse, const int tpb, const int W) {
+        const int si1, const int sis1, const bool write_inverse, const int tpb, const int W, const int bias) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     const int n_expert_used = n_expert_used_template == 0 ? n_expert_used_var : n_expert_used_template;
 
@@ -450,7 +509,7 @@ static __global__ void mm_ids_scatter(
             iex = p - itl*n_expert_used;
             it  = it0 + itl;
             const int e = ids[(size_t) it*si1 + iex];
-            expert_used = e >= 0 && e < n_experts ? e : -1;
+            expert_used = mm_ids_bucket(e, n_experts, bias);
         }
 
         // rank by lane among lanes with the same expert: keeps the token-major, slot-minor order of mm_ids_helper
@@ -491,7 +550,8 @@ template <int n_expert_used_template>
 static void launch_mm_ids_counting_sort(
         ggml_cuda_pool & pool,
         const int32_t * __restrict__ ids, int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, int32_t * __restrict__ expert_bounds,
-        const int n_experts, const int n_tokens, const int n_expert_used_var, const int nchannels_y, const int si1, const int sis1, const bool write_inverse, cudaStream_t stream) {
+        const int n_experts_real, const int n_tokens, const int n_expert_used_var, const int nchannels_y, const int si1, const int sis1, const bool write_inverse, const int bias, cudaStream_t stream) {
+    const int n_experts = n_experts_real + bias;
     const int id        = ggml_cuda_get_device();
     const int warp_size = ggml_cuda_info().devices[id].warp_size;
     const int nsm       = ggml_cuda_info().devices[id].nsm;
@@ -511,7 +571,7 @@ static void launch_mm_ids_counting_sort(
     const size_t nbytes_shared = (size_t) n_experts*sizeof(int32_t);
 
     mm_ids_hist<n_expert_used_template><<<W, warp_size, nbytes_shared, stream>>>
-        (ids, hist.ptr, n_experts, n_tokens, n_expert_used_var, si1, tpb, W);
+        (ids, hist.ptr, n_experts, n_tokens, n_expert_used_var, si1, tpb, W, bias);
     CUDA_CHECK(cudaGetLastError());
 
     mm_ids_scan_rows<<<n_experts, MM_IDS_SCAN_BLOCK, 0, stream>>>(hist.ptr, row_total.ptr, W);
@@ -522,13 +582,13 @@ static void launch_mm_ids_counting_sort(
 
     mm_ids_scatter<n_expert_used_template><<<W, warp_size, nbytes_shared, stream>>>
         (ids, ids_src1, ids_dst, expert_bounds, hist.ptr, n_experts, n_tokens, n_expert_used_var,
-         nchannels_y, si1, sis1, write_inverse, tpb, W);
+         nchannels_y, si1, sis1, write_inverse, tpb, W, bias);
     CUDA_CHECK(cudaGetLastError());
 }
 
 static bool mm_ids_counting_sort_possible(const int n_experts) {
     const int id = ggml_cuda_get_device();
-    return (size_t) n_experts*sizeof(int32_t) <= ggml_cuda_info().devices[id].smpb;
+    return (size_t) (n_experts + 1)*sizeof(int32_t) <= ggml_cuda_info().devices[id].smpb;
 }
 
 static bool mm_ids_legacy_possible(const int n_tokens, const int n_expert_used) {
@@ -635,6 +695,13 @@ static __global__ void mm_ids_tile_spec(
     const int n_seams = fastdiv(n_slots + tile_width.z - 1, tile_width);
     tile_spec[n_seams + expert] = {expert, col_low, col_high, /*padding =*/ 0};
 
+    // The columns of the skipped slots come first and have no tiles; zero the seam slots before expert 0.
+    if (expert == 0) {
+        for (int s = 0; s < int(fastdiv(nex_prev + tile_width.z - 1, tile_width)); ++s) {
+            tile_spec[s] = {0, 0, 0, 0};
+        }
+    }
+
     // Out-of-slice expert IDs leave expert_bounds[n_experts] < n_slots; zero trailing seam slots.
     if (expert == n_experts - 1) {
         const int used_seams = fastdiv(expert_bounds[n_experts] + tile_width.z - 1, tile_width);
@@ -644,35 +711,81 @@ static __global__ void mm_ids_tile_spec(
     }
 }
 
-#define MM_IDS_SWITCH(stmt)                     \
+#define MM_IDS_SWITCH(...)                      \
     switch (n_expert_used) {                    \
-        case  2: { constexpr int neu =  2; stmt; } break; \
-        case  4: { constexpr int neu =  4; stmt; } break; \
-        case  6: { constexpr int neu =  6; stmt; } break; \
-        case  8: { constexpr int neu =  8; stmt; } break; \
-        case 10: { constexpr int neu = 10; stmt; } break; \
-        case 16: { constexpr int neu = 16; stmt; } break; \
-        case 32: { constexpr int neu = 32; stmt; } break; \
-        default: { constexpr int neu =  0; stmt; } break; \
+        case  1: { constexpr int neu =  1; __VA_ARGS__; } break; \
+        case  2: { constexpr int neu =  2; __VA_ARGS__; } break; \
+        case  4: { constexpr int neu =  4; __VA_ARGS__; } break; \
+        case  6: { constexpr int neu =  6; __VA_ARGS__; } break; \
+        case  8: { constexpr int neu =  8; __VA_ARGS__; } break; \
+        case 10: { constexpr int neu = 10; __VA_ARGS__; } break; \
+        case 16: { constexpr int neu = 16; __VA_ARGS__; } break; \
+        case 32: { constexpr int neu = 32; __VA_ARGS__; } break; \
+        default: { constexpr int neu =  0; __VA_ARGS__; } break; \
     }
+
+// bias 1 sorts the ids -1 in front of the experts, expert_bounds then holds n_experts + 2 entries
+static void launch_mm_ids_sort(
+        ggml_cuda_pool & pool,
+        const int32_t * ids, int32_t * ids_src1, int32_t * ids_dst, int32_t * expert_bounds,
+        const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y, const int si1, const int sis1, const bool write_inverse,
+        const int bias, cudaStream_t stream) {
+    GGML_ASSERT(n_tokens > 0 && mm_ids_counting_sort_possible(n_experts));
+
+    MM_IDS_SWITCH(launch_mm_ids_counting_sort<neu>(pool, ids, ids_src1, ids_dst, expert_bounds,
+        n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse, bias, stream));
+}
 
 void ggml_cuda_launch_mm_ids_sort(
         ggml_cuda_pool & pool,
         const int32_t * ids, int32_t * ids_src1, int32_t * ids_dst, int32_t * expert_bounds,
         const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y, const int si1, const int sis1, const bool write_inverse, cudaStream_t stream) {
-    GGML_ASSERT(n_tokens > 0 && mm_ids_counting_sort_possible(n_experts));
-
-    MM_IDS_SWITCH(launch_mm_ids_counting_sort<neu>(pool, ids, ids_src1, ids_dst, expert_bounds,
-        n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse, stream));
+    launch_mm_ids_sort(pool, ids, ids_src1, ids_dst, expert_bounds,
+        n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse, /*bias =*/ 0, stream);
 }
 
+template <ggml_type type_dst>
 static void launch_mm_ids_helper_switch(
         const int32_t * __restrict__ ids,
         int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
         int32_t * __restrict__ expert_bounds, const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y, const int tile_width,
-        const int si1, const int sis1, const bool write_inverse, cudaStream_t stream) {
-    MM_IDS_SWITCH(launch_mm_ids_helper<neu>(ids, ids_src1, ids_dst, tile_spec, expert_bounds,
-        n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse, stream));
+        const int si1, const int sis1, const bool write_inverse,
+        ggml_cuda_float_type_t<type_dst> * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst,
+        cudaStream_t stream) {
+    MM_IDS_SWITCH(launch_mm_ids_helper<neu, type_dst>(ids, ids_src1, ids_dst, tile_spec, expert_bounds,
+        n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
+        dst, nrows, stride_channel_dst, stride_col_dst, stream));
+}
+
+// zeroes the dst rows of the skipped slots (id -1), the counting sort has no blocks for them
+template <ggml_type type_dst>
+static __global__ void mm_ids_zero_skipped(
+        const int32_t * __restrict__ ids, ggml_cuda_float_type_t<type_dst> * __restrict__ dst,
+        const int n_tokens, const int n_expert_used, const int si1, const int nrows,
+        const int64_t stride_channel_dst, const int64_t stride_col_dst) {
+    typedef ggml_cuda_float_type_t<type_dst> dst_t;
+
+    for (int it = blockIdx.x; it < n_tokens; it += gridDim.x) {
+        for (int iex = 0; iex < n_expert_used; ++iex) {
+            if (ids[it*si1 + iex] >= 0) {
+                continue;
+            }
+            dst_t * dst_row = dst + it*stride_col_dst + iex*stride_channel_dst;
+            for (int i = threadIdx.x; i < nrows; i += blockDim.x) {
+                dst_row[i] = ggml_cuda_cast<dst_t>(0.0f);
+            }
+        }
+    }
+}
+
+template <ggml_type type_dst>
+static void launch_mm_ids_zero_skipped(
+        const int32_t * ids, void * dst, const int n_tokens, const int n_expert_used, const int si1, const int nrows,
+        const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream) {
+    const int nblocks = std::min(n_tokens, ggml_cuda_info().devices[ggml_cuda_get_device()].nsm);
+    mm_ids_zero_skipped<type_dst><<<nblocks, 256, 0, stream>>>
+        (ids, (ggml_cuda_float_type_t<type_dst> *) dst, n_tokens, n_expert_used, si1, nrows, stride_channel_dst, stride_col_dst);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void ggml_cuda_launch_mm_ids_helper(
@@ -680,37 +793,64 @@ void ggml_cuda_launch_mm_ids_helper(
         const int32_t * __restrict__ ids,
         int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
         const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y, const int tile_width,
-        const int si1, const int sis1, const bool write_inverse, cudaStream_t stream) {
-    if (mm_ids_use_counting_sort(n_experts, n_tokens, n_expert_used)) {
-        ggml_cuda_pool_alloc<int32_t> expert_bounds(pool, n_experts + 1);
+        const int si1, const int sis1, const bool write_inverse,
+        void * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, const ggml_type type_dst,
+        cudaStream_t stream) {
+    GGML_ASSERT(type_dst == GGML_TYPE_F32 || type_dst == GGML_TYPE_BF16);
 
-        ggml_cuda_launch_mm_ids_sort(pool, ids, ids_src1, ids_dst, expert_bounds.ptr,
-            n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse, stream);
+    const bool tiles_by_col = ggml_cuda_mm_ids_tiles_by_col(n_experts, int64_t(n_tokens)*n_expert_used, tile_width);
+    if (!tiles_by_col && mm_ids_use_counting_sort(n_experts, n_tokens, n_expert_used)) {
+        ggml_cuda_pool_alloc<int32_t> expert_bounds(pool, n_experts + 2);
+
+        launch_mm_ids_sort(pool, ids, ids_src1, ids_dst, expert_bounds.ptr,
+            n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse, /*bias =*/ 1, stream);
 
         const int block_size = 256;
         mm_ids_tile_spec<<<(n_experts + block_size - 1)/block_size, block_size, 0, stream>>>
-            (expert_bounds.ptr, tile_spec, n_experts, n_tokens*n_expert_used, init_fastdiv_values(tile_width));
+            (expert_bounds.ptr + 1, tile_spec, n_experts, n_tokens*n_expert_used, init_fastdiv_values(tile_width));
         CUDA_CHECK(cudaGetLastError());
+
+        if (!dst) {
+            return;
+        }
+        if (type_dst == GGML_TYPE_F32) {
+            launch_mm_ids_zero_skipped<GGML_TYPE_F32>(ids, dst, n_tokens, n_expert_used, si1, nrows, stride_channel_dst, stride_col_dst, stream);
+        } else {
+            launch_mm_ids_zero_skipped<GGML_TYPE_BF16>(ids, dst, n_tokens, n_expert_used, si1, nrows, stride_channel_dst, stride_col_dst, stream);
+        }
         return;
     }
 
-    launch_mm_ids_helper_switch(ids, ids_src1, ids_dst, tile_spec, nullptr,
-        n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse, stream);
+    switch (type_dst) {
+        case GGML_TYPE_F32:
+            launch_mm_ids_helper_switch<GGML_TYPE_F32>(ids, ids_src1, ids_dst, tile_spec, nullptr,
+                n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
+                (float *) dst, nrows, stride_channel_dst, stride_col_dst, stream);
+            break;
+        default:
+            launch_mm_ids_helper_switch<GGML_TYPE_BF16>(ids, ids_src1, ids_dst, tile_spec, nullptr,
+                n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
+                (nv_bfloat16 *) dst, nrows, stride_channel_dst, stride_col_dst, stream);
+            break;
+    }
 }
 
 void ggml_cuda_launch_mm_ids_helper(
         ggml_cuda_pool & pool,
         const int32_t * __restrict__ ids, int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, int32_t * __restrict__ expert_bounds,
         const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y,
-        const int si1, const int sis1, const bool write_inverse, cudaStream_t stream) {
+        const int si1, const int sis1, const bool write_inverse,
+        float * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream) {
     if (mm_ids_use_counting_sort(n_experts, n_tokens, n_expert_used)) {
         ggml_cuda_launch_mm_ids_sort(pool, ids, ids_src1, ids_dst, expert_bounds,
             n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse, stream);
+        launch_mm_ids_zero_skipped<GGML_TYPE_F32>(ids, dst, n_tokens, n_expert_used, si1, nrows, stride_channel_dst, stride_col_dst, stream);
         return;
     }
 
-    launch_mm_ids_helper_switch(ids, ids_src1, ids_dst, nullptr, expert_bounds,
-        n_experts, n_tokens, n_expert_used, nchannels_y, /*tile_width =*/ 1, si1, sis1, write_inverse, stream);
+    launch_mm_ids_helper_switch<GGML_TYPE_F32>(ids, ids_src1, ids_dst, nullptr, expert_bounds,
+        n_experts, n_tokens, n_expert_used, nchannels_y, /*tile_width =*/ 1, si1, sis1, write_inverse,
+        dst, nrows, stride_channel_dst, stride_col_dst, stream);
 }
 
 #undef MM_IDS_SWITCH

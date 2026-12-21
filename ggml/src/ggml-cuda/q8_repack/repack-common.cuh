@@ -1,7 +1,9 @@
 // Shared layout helpers and device-side data types for the Q8_0 repacked-weight path.
 #pragma once
 
-#include "../common.cuh"
+#include "../common-context.cuh"
+#include "../common-float.cuh"
+#include "../common-reduce.cuh"
 #include "../mmq.cuh"
 #include "../quantize.cuh"
 #include "../vecdotq.cuh"   // get_int_from_table_16, for the MXFP4 nibble expand

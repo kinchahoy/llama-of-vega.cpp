@@ -1,4 +1,4 @@
-#include "common.cuh"
+#include "common-context.cuh"
 
 bool ggml_cuda_should_use_sgemm_f32(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
 

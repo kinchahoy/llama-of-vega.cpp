@@ -15,7 +15,7 @@ static __global__ void flashnext_expert_groups(const int32_t * ids, int * groups
     }
     const int expert = ids[(entry / slots)*stride + entry % slots];
     int * group = groups + entry*(FLASHNEXT_GROUP_ENTRIES + 1);
-    group[0] = 0;
+    group[0] = expert < 0 ? -1 : 0;
     if (expert < 0) {
         return;
     }
@@ -114,7 +114,11 @@ static __global__ void flashnext_moe_grouped(
     const int * group = groups + blockIdx.y*(FLASHNEXT_GROUP_ENTRIES + 1);
     const int count = group[0];
     const int row = blockIdx.x*blockDim.y + threadIdx.y;
-    if (count == 0 || row >= rows) {
+    if (count <= 0 || row >= rows) {
+        if (count < 0 && row < rows) {
+            const int e = blockIdx.y;
+            dst[(e / slots)*dst_token_stride + (e % slots)*dst_channel_stride + row] = 0.0f;
+        }
         return;
     }
     const int entry0 = group[1];
