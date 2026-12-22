@@ -1181,9 +1181,9 @@ protected:
         const int32_t n_swa_dft = llama_model_n_swa(model_dft);
 
         {
-            const bool is_swa_bounded = n_swa_dft > 1 && llama_model_meta_val_str(model_dft, "dflash.hyper_connection.count", nullptr, 0) >= 0;
+            // no layer of the draft can see rows older than the window
+            const bool is_swa_bounded = n_swa_dft > 1 && llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft);
             if (is_swa_bounded) {
-                GGML_ASSERT(llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft));
                 swa_bound = n_swa_dft - 1 + (int32_t) llama_n_rs_seq(ctx_tgt);
             }
         }
@@ -1483,7 +1483,40 @@ public:
     }
 
     bool flush_pending() {
+        if (swa_bound > 0) {
+            if (!replay_join()) {
+                return false;
+            }
+            trim_pending();
+            // a trimmed prompt leaves a gap behind the cached rows, and all of those are out of the window
+            auto * mem = llama_get_memory(params.ctx_dft);
+            std::vector<bool> seen(n_seq, false);
+            for (const auto & pc : pending) {
+                if (seen[pc.seq_id]) {
+                    continue;
+                }
+                seen[pc.seq_id] = true;
+                const llama_pos p_last = llama_memory_seq_pos_max(mem, pc.seq_id);
+                if (p_last >= 0 && pc.p0 > p_last + 1) {
+                    llama_memory_seq_rm(mem, pc.seq_id, -1, -1);
+                }
+            }
+        }
         return flush_pending_upto(pending.size());
+    }
+
+    // drop the deferred rows that are out of the draft window
+    void trim_pending() {
+        std::vector<llama_pos> keep_from(n_seq, 0);
+        for (const auto & pc : pending) {
+            keep_from[pc.seq_id] = std::max(keep_from[pc.seq_id], pc.p0 + pc.n - swa_bound);
+        }
+        for (auto & pc : pending) {
+            const llama_pos n_drop = std::min(std::max(keep_from[pc.seq_id] - pc.p0, 0), pc.n);
+            pc.p0 += n_drop;
+            pc.n  -= n_drop;
+        }
+        pending.erase(std::remove_if(pending.begin(), pending.end(), [](const pending_chunk & pc) { return pc.n == 0; }), pending.end());
     }
 
     bool reset(llama_seq_id seq_id) override {
@@ -1564,7 +1597,11 @@ public:
             }
 
             int32_t start_offset = 0;
-            if (swa_bound > 0) {
+            // deferred prompt rows are trimmed in trim_pending()
+            if (swa_bound > 0 && (use_dev_features || !in_prompt[seq_id] || !accum_enabled)) {
+                if (!replay_join()) {
+                    return false;
+                }
                 const llama_pos pos_max = batch_in.tokens[rows.back()].pos[0];
                 start_offset = n_rows;
                 while (start_offset > 0 &&
@@ -1634,6 +1671,11 @@ public:
                             ctx_tgt, seq_id, batch_in.tokens[ib].pos[0], n_chunk);
                         if (epoch != 0) {
                             pending.push_back({seq_id, batch_in.tokens[ib].pos[0], n_chunk, epoch});
+                            if (swa_bound > 0) {
+                                // the next chunks can push these rows out of the window, so replay only the last window at the first draft
+                                trim_pending();
+                                continue;
+                            }
                             // Lag-one flush: replay every pending chunk except the one
                             // just recorded. Its readiness event bounds the wait to
                             // work already finished, so the target keeps computing the

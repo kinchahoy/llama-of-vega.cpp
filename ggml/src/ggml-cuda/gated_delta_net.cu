@@ -364,7 +364,7 @@ static void launch_gated_delta_net(
     const int device = ggml_cuda_get_device();
     const int cc = ggml_cuda_info().devices[device].cc;
     if constexpr (cols_per_warp != 1) {
-        if (cc == GGML_CUDA_CC_VEGA20 && !prologue) {
+        if (cc == GGML_CUDA_CC_VEGA20) {
             launch_gated_delta_net<T, KDA, keep_rs_t, replay, 1>(
                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
                 S_v, H, n_tokens, n_seqs, sq1, sq2, sq3,
@@ -392,7 +392,7 @@ static void launch_gated_delta_net(
     if constexpr (!KDA && !keep_rs_t && std::is_same_v<T, float>) {
         if (prologue) {
             GGML_ASSERT(S_v == 128);
-            ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, false, false, replay, gdn_cols_per_warp, true>, launch_params,
+            ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, false, false, replay, cols_per_warp, true>, launch_params,
                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
                 sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
@@ -473,15 +473,16 @@ static ggml_cuda_gdn_mma_args<T> ggml_cuda_gdn_mma_args_from_tensor(const ggml_t
 
 bool ggml_cuda_gated_delta_net_prologue_supported(int device, const ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache & cache) {
     const ggml_tensor * v = dst->src[2];
-    if (ggml_cuda_info().devices[device].cc == GGML_CUDA_CC_VEGA20) {
-        return false;
-    }
     if (v->ne[0] != 128 || dst->src[3]->ne[0] != 1 || ggml_get_op_params_i32(dst, 0) > 1 || dst->src[0]->type != GGML_TYPE_F32) {
         return false;
     }
     if (dst->src[6] != nullptr) {
         // replay: with the stores the kernel runs all the tokens of the ubatch
         return cache.in_dst[0] != nullptr;
+    }
+    // long batches take the chunked kernel, it has no prologue (see chunk_eligible)
+    if (ggml_cuda_info().devices[device].cc == GGML_CUDA_CC_VEGA20 && v->ne[2] >= 2 * 64) {
+        return false;
     }
     ggml_cuda_gdn_mma_args<float> args = ggml_cuda_gdn_mma_args_from_tensor<float>(dst);
     args.state_out = cache.data;

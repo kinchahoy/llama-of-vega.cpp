@@ -807,7 +807,7 @@ static __global__ void mul_mat_vec_q(
 
     const     int tid = warp_size*threadIdx.y + threadIdx.x;
     const     int row0 = rows_per_cuda_block*blockIdx.x;
-          int blocks_per_row_x = ncols_x / qk;
+    const     int blocks_per_row_x = ncols_x / qk;
     constexpr int blocks_per_iter = vdr * nwarps*warp_size / qi;
 
     const bool shared_expert = has_fusion && fusion.shared_up && blockIdx.y == gridDim.y - 1;
@@ -821,18 +821,19 @@ static __global__ void mul_mat_vec_q(
     uint32_t channel_x;
     uint32_t channel_y;
     uint32_t sample_dst;
-    bool skip_expert = false;
 
     ggml_cuda_pdl_sync();
     sample_dst = blockIdx.z;
     if (ncols_dst == 1 && ids) {
         const int32_t id = shared_expert ? 0 : ids[channel_dst];
         // a negative id skips the expert, its rows of the result are zero
-        skip_expert = id < 0;
-        if (skip_expert) {
-            blocks_per_row_x = 0;
+        if (id < 0) {
+            if (threadIdx.y == 0 && threadIdx.x < rows_per_cuda_block && (rows_per_cuda_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_dst)) {
+                mmvq_store_dst(dst, type_dst, sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0 + threadIdx.x, 0.0f);
+            }
+            return;
         }
-        channel_x = skip_expert ? 0 : id;
+        channel_x = id;
         channel_y = fastmodulo(channel_dst, nchannels_y);
     } else {
         channel_x = shared_expert ? 0 : fastdiv(channel_dst, channel_ratio);
@@ -1063,7 +1064,7 @@ static __global__ void mul_mat_vec_q(
                         }
                     }
                 }
-                mmvq_store_dst(dst, type_dst, offset_dst + j*stride_col_dst + i, skip_expert ? 0.0f : result);
+                mmvq_store_dst(dst, type_dst, offset_dst + j*stride_col_dst + i, result);
             }
         }
     }

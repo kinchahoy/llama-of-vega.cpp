@@ -3395,6 +3395,15 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 }
                 bcj.nodes[i] = ggml_backend_meta_buffer_simple_tensor(node, j);
                 GGML_ASSERT(bcj.nodes[i]);
+
+                // graph_optimize links a MUL and its scratch tensor through extra, link the tensors of this lane too
+                ggml_tensor * scratch = node->op == GGML_OP_MUL ? (ggml_tensor *) node->extra : nullptr;
+                if (scratch != nullptr && scratch->extra == node && ggml_backend_buffer_is_meta(scratch->buffer)) {
+                    ggml_tensor * scratch_j = ggml_backend_meta_buffer_simple_tensor(scratch, j);
+                    GGML_ASSERT(scratch_j);
+                    bcj.nodes[i]->extra = scratch_j;
+                    scratch_j->extra    = bcj.nodes[i];
+                }
             }
         }
 
@@ -4369,6 +4378,26 @@ static void ggml_backend_meta_event_wait(ggml_backend_t backend, ggml_backend_ev
     }
 }
 
+// All lanes run the same nodes, so the first lane plans the fusions for all of them on the meta graph.
+static void ggml_backend_meta_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_META_GRAPH_OPTIMIZE");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, 0);
+    if (!enabled || simple_backend->iface.graph_optimize == nullptr) {
+        return;
+    }
+    // the other backends do not know fusion_only
+    const char * reg_name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backend)));
+    if (strcmp(reg_name, "CUDA") != 0 && strcmp(reg_name, "ROCm") != 0) {
+        return;
+    }
+    ggml_backend_graph_optimize_params simple_params = *params;
+    simple_params.fusion_only = true;
+    simple_backend->iface.graph_optimize(simple_backend, cgraph, &simple_params);
+}
+
 static const ggml_backend_i ggml_backend_meta_i = {
     /* .get_name                = */ ggml_backend_meta_get_name,
     /* .free                    = */ ggml_backend_meta_free,
@@ -4385,7 +4414,7 @@ static const ggml_backend_i ggml_backend_meta_i = {
     /* .graph_compute           = */ ggml_backend_meta_graph_compute,
     /* .event_record            = */ ggml_backend_meta_event_record,
     /* .event_wait              = */ ggml_backend_meta_event_wait,
-    /* .graph_optimize          = */ nullptr,
+    /* .graph_optimize          = */ ggml_backend_meta_graph_optimize,
 };
 
 bool ggml_backend_is_meta(ggml_backend_t backend) {

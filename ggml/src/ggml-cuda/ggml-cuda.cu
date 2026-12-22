@@ -3365,9 +3365,13 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         ggml_cuda_fusion_add_alloc_deps(cuda_ctx, cgraph, params);
 
         // the concurrent-stream reordering can move the matmuls past the end of the scratch lifetime
-        if (!enable_graph_optimization) {
+        if (!enable_graph_optimization || params->fusion_only) {
             ggml_cuda_convert_add_scratch(cgraph, params);
         }
+    }
+
+    if (params->fusion_only) {
+        return;
     }
 
 #ifdef USE_CUDA_GRAPH

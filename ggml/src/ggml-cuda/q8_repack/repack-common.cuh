@@ -4,6 +4,7 @@
 #include "../common-context.cuh"
 #include "../common-float.cuh"
 #include "../common-reduce.cuh"
+#include "../fusion.cuh"
 #include "../mmq.cuh"
 #include "../quantize.cuh"
 #include "../vecdotq.cuh"   // get_int_from_table_16, for the MXFP4 nibble expand
@@ -729,6 +730,14 @@ static inline block_q8_1 * repack_quantize_src1_q8_1(
         int64_t ne10, int64_t ne10_padded, int64_t s11, int64_t s12, int64_t s13,
         int64_t nrows, int64_t ne2, int64_t ne3, size_t nblocks,
         ggml_cuda_pool_alloc<block_q8_1> & fallback, cudaStream_t stream) {
+    // [TAG_CONVERT_SCRATCH] the norm before this matmul can have written the same rows
+    if (src1->type == GGML_TYPE_F32 && ne10 == src1->ne[0] && nrows*ne2*ne3 == ggml_nrows(src1) &&
+            ne10_padded == GGML_PAD(ne10, MATRIX_ROW_PADDING)) {
+        if (const void * rows = ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1)) {
+            return (block_q8_1 *) const_cast<void *>(rows);
+        }
+    }
+
     bool hit = false;
     char * cached = ggml_cuda_q8_1_cache_acquire(ctx, src1, /*variant =*/ 0, ne10_padded,
                                                  s11, s12, s13, nblocks * sizeof(block_q8_1), hit);

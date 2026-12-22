@@ -135,6 +135,10 @@ extern "C" {
         struct ggml_tensor * (*add_scratch)(void * user_data, size_t nbytes, struct ggml_tensor * first, struct ggml_tensor * last);
 
         void * user_data;
+
+        // the graph is a template for the graphs that graph_compute gets (meta backend), its nodes are not computed as they are:
+        // only reorder nodes for fusions, add allocation dependencies and reserve scratch memory
+        bool fusion_only;
     };
 
     struct ggml_backend_i {

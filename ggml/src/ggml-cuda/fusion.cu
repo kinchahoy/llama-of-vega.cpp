@@ -1484,17 +1484,19 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
 
 // conv history of a recurrent layer (build_conv_state_replay):
 // GET_ROWS(hist, cols) -> CONCAT(win, x) -> the store (VIEW, RESHAPE, VIEW, CPY) -> TRANSPOSE -> CONT -> SSM_CONV -> SILU
-// gfx906 keeps the fork GDN fusions (conv+qk-norm, gates) and their node order; the upstream conv state fusion is opt-in there
-static bool ggml_cuda_gdn_state_fusion_enabled(const ggml_backend_cuda_context * cuda_ctx) {
+// GGML_CUDA_GDN_STATE_FUSION=0 turns the fusion off, with its node reorder
+static bool ggml_cuda_gdn_state_fusion_enabled() {
     static const bool on = []() {
         const char * env = getenv("GGML_CUDA_GDN_STATE_FUSION");
-        return env != nullptr && atoi(env) != 0;
+        return env == nullptr || atoi(env) != 0;
     }();
-    return on || ggml_cuda_info().devices[cuda_ctx->device].cc != GGML_CUDA_CC_VEGA20;
+    return on;
 }
 
+// opt-in on gfx906: every warp repeats the q/k norms, which costs 10% prompt speed at 16-127 tokens and gains nothing at 1 token
 static bool ggml_cuda_gdn_prologue_gather_enabled(const ggml_backend_cuda_context * cuda_ctx) {
-    return ggml_cuda_info().devices[cuda_ctx->device].cc != GGML_CUDA_CC_VEGA20;
+    static const char * env = getenv("GGML_CUDA_GDN_PROLOGUE");
+    return env != nullptr ? atoi(env) != 0 : ggml_cuda_info().devices[cuda_ctx->device].cc != GGML_CUDA_CC_VEGA20;
 }
 
 static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
@@ -2412,6 +2414,24 @@ static bool ggml_cuda_match_moe_shared_gate_add(const ggml_cgraph * cgraph, int 
     return true;
 }
 
+// ADD -> RMS_NORM -> MUL, the ADD stays a graph output. Does not depend on the batch size.
+static bool ggml_cuda_match_add_rms_norm_mul(const ggml_cgraph * cgraph, const int i) {
+    return i >= 0 && i + 2 < cgraph->n_nodes && cgraph->nodes[i]->op == GGML_OP_ADD &&
+        ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL }, { i, i + 2 }) &&
+        ggml_cuda_add_rms_norm_mul_supported(cgraph->nodes[i], cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
+}
+
+// The fused kernel runs one block per row, so the output may be in place of an input but must not be shifted against it.
+static bool ggml_cuda_add_rms_norm_mul_ranges_ok(const ggml_tensor * add, const ggml_tensor * rms_norm, const ggml_tensor * mul) {
+    for (int s = 0; s < 2; ++s) {
+        if (add->src[s]->data != mul->data && ggml_cuda_tensors_overlap(add->src[s], mul)) {
+            return false;
+        }
+    }
+    const ggml_tensor * w = mul->src[0] == rms_norm ? mul->src[1] : mul->src[0];
+    return !ggml_cuda_tensors_overlap(add, mul) && !ggml_cuda_tensors_overlap(w, mul);
+}
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
@@ -2421,21 +2441,20 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     ggml_tensor * node = cgraph->nodes[i];
 
     // residual add followed by the next norm: the add result stays a graph output
-    if (node->op == GGML_OP_ADD &&
-            ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL }, { i, i + 2 }) &&
-            ggml_cuda_add_rms_norm_mul_supported(node, cgraph->nodes[i + 1], cgraph->nodes[i + 2])) {
+    if (ggml_cuda_match_add_rms_norm_mul(cgraph, i) &&
+            ggml_cuda_add_rms_norm_mul_ranges_ok(node, cgraph->nodes[i + 1], cgraph->nodes[i + 2])) {
         block_q8_1 * q = ggml_cuda_q8_1_producer_target(*cuda_ctx, cgraph, i + 2);
         ggml_cuda_op_add_rms_norm_mul(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], q);
         return 2;
     }
 
-    if (node->op == GGML_OP_GET_ROWS && ggml_cuda_gdn_state_fusion_enabled(cuda_ctx)) {
+    if (node->op == GGML_OP_GET_ROWS && ggml_cuda_gdn_state_fusion_enabled()) {
         if (int n = ggml_cuda_try_fuse_ssm_conv_hist(cuda_ctx, cgraph, i)) {
             return n;
         }
     }
 
-    if (node->op == GGML_OP_CONCAT && ggml_cuda_gdn_state_fusion_enabled(cuda_ctx)) {
+    if (node->op == GGML_OP_CONCAT && ggml_cuda_gdn_state_fusion_enabled()) {
         if (int n = ggml_cuda_try_fuse_ssm_conv_state(cuda_ctx, cgraph, i)) {
             return n;
         }
@@ -2965,7 +2984,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         // above guarantees the bias matches the mm output layout the host expects.
         if (ggml_cuda_repack_mmv_fusion_supported(src0) &&
             ggml_cuda_repack_mmv_fusion_width_ok(mm_node->ne[1], false, src0->type) &&
-            ids == nullptr && mm_node->ne[1] == 1) {
+            ids == nullptr && mm_node->ne[1] == 1 && !bias_bf16 &&
+            mm_node->type == GGML_TYPE_F32 && bias_node->type == GGML_TYPE_F32 &&
+            !ggml_cuda_tensors_overlap(bias_node, src1)) {
             ggml_cuda_mul_mat_vec_repacked_fused(*cuda_ctx, src0, src1, bias_node, &fusion_data);
             fused_mul_mat_vec = true;
             fused_node_count  = 2;
@@ -3127,7 +3148,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
 
     ggml_cuda_set_device(cuda_ctx->device);
     for (int i = 0; i < cgraph->n_nodes; ++i) {
-        if (ggml_cuda_gdn_state_fusion_enabled(cuda_ctx)) {
+        if (ggml_cuda_gdn_state_fusion_enabled()) {
             ggml_cuda_gather_ssm_conv_state(cgraph, i, params);
         }
         if (ggml_cuda_gdn_prologue_gather_enabled(cuda_ctx)) {
@@ -3155,6 +3176,11 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
+        // Keep the ADD inputs alive until the MUL. No skip: another fusion can still take these nodes.
+        if (ggml_cuda_match_add_rms_norm_mul(cgraph, i)) {
+            add_alloc_deps(i, i + 2);
+        }
+
         // Keep the inputs of the fused gate/up/GLU MMQ kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).
         if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
             ggml_tensor * glu  = cgraph->nodes[i + 2];
@@ -3386,6 +3412,12 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         }
         // a link left from an earlier split of the same graph
         mul->extra = nullptr;
+
+        // ADD -> RMS_NORM -> MUL does not write the scratch, but a matmul can take the ADD first
+        if (ggml_cuda_match_add_rms_norm_mul(cgraph, i - 1) &&
+                !(i >= 2 && ggml_can_fuse(cgraph, i - 2, { GGML_OP_MUL_MAT, GGML_OP_ADD }))) {
+            continue;
+        }
 
         // only checks that do not depend on the batch size, the norm kernel checks the rest
         const int64_t ne0 = mul->ne[0];

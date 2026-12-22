@@ -689,7 +689,7 @@ bool ggml_cuda_mm_ids_device_sort_supported(const int n_experts, const int n_tok
     return mm_ids_counting_sort_enabled() && mm_ids_device_sort_faster(n_experts, n_tokens, n_expert_used);
 }
 
-// tile_spec from the expert bounds of the counting sort: the same tiles as the tail of mm_ids_helper. One thread per expert.
+// tile_spec from the expert bounds of the counting sort: the same tiles and order as the tail of mm_ids_helper. One thread per expert.
 static __global__ void mm_ids_tile_spec(
         const int32_t * __restrict__ expert_bounds, ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
         const int n_experts, const int n_slots, const uint3 tile_width) {
@@ -707,7 +707,7 @@ static __global__ void mm_ids_tile_spec(
 
     // The while loop covers all tiles at the seams containing the column with % tile_width == 0.
     while (col_high > fastdiv(col_low + tile_width.z - 1, tile_width) * tile_width.z) {
-        tile_spec[fastdiv(col_low + tile_width.z - 1, tile_width)]
+        tile_spec[fastdiv(col_low + tile_width.z - 1, tile_width) + expert]
             = {expert, col_low, col_high, /*padding =*/ 0};
 
         col_low  = col_high;
@@ -715,8 +715,8 @@ static __global__ void mm_ids_tile_spec(
     }
 
     // Finally, at most one extra tile_spec between the seams per expert.
-    const int n_seams = fastdiv(n_slots + tile_width.z - 1, tile_width);
-    tile_spec[n_seams + expert] = {expert, col_low, col_high, /*padding =*/ 0};
+    tile_spec[fastdiv(nex_prev + n_match + tile_width.z - 1, tile_width) + expert]
+        = {expert, col_low, col_high, /*padding =*/ 0};
 
     // The columns of the skipped slots come first and have no tiles; zero the seam slots before expert 0.
     if (expert == 0) {
@@ -725,11 +725,12 @@ static __global__ void mm_ids_tile_spec(
         }
     }
 
-    // Out-of-slice expert IDs leave expert_bounds[n_experts] < n_slots; zero trailing seam slots.
+    // Out-of-slice expert IDs leave expert_bounds[n_experts] < n_slots; zero the unused slots at the end.
     if (expert == n_experts - 1) {
+        const int n_seams    = fastdiv(n_slots + tile_width.z - 1, tile_width);
         const int used_seams = fastdiv(expert_bounds[n_experts] + tile_width.z - 1, tile_width);
         for (int s = used_seams; s < n_seams; ++s) {
-            tile_spec[s] = {0, 0, 0, 0};
+            tile_spec[s + n_experts] = {0, 0, 0, 0};
         }
     }
 }

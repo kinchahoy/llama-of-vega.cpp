@@ -421,15 +421,16 @@ static __device__ __forceinline__ T topk_moe_warp_minmax(T x) {
 }
 
 /*
-    One 32-lane warp per row (two rows per wave64), no bias, no groups, no delayed softmax, n_used <= 16.
+    One 32-lane warp per row (two rows per wave64), no groups, no delayed softmax, n_used <= 16.
     Same results as topk_moe_cuda, with the winner chosen by lowest expert id among equal values.
     The k loop is rolled: for a single wave the cold instruction fetch costs more than the loop overhead.
 */
-template <int n_experts, int n_used>
+template <int n_experts, int n_used, bool has_bias>
 __launch_bounds__(TOPK_MOE_ROWS_PER_BLOCK * WARP_SIZE, 1)
 __global__ void topk_moe_wave_cuda(const float *         logits,
                                    float *               weights,
                                    int32_t *             ids,
+                                   const float *         bias,
                                    const int             n_rows,
                                    const float           clamp_val,
                                    const float           scale_val,
@@ -498,6 +499,19 @@ __global__ void topk_moe_wave_cuda(const float *         logits,
         }
     }
 
+    // with a bias: select on wt + bias, return the weight without the bias
+    [[maybe_unused]] float prob[has_bias ? ept : 1];
+    if constexpr (has_bias) {
+#pragma unroll
+        for (int i = 0; i < ept; i++) {
+            prob[i] = wt[i];
+            wt[i]  += bias[lane + i * WARP_SIZE];
+            if (__isnanf(wt[i])) {
+                wt[i] = -FLT_MAX;
+            }
+        }
+    }
+
     float out_w  = 0.f;
     int   out_id = 0;
 
@@ -518,6 +532,16 @@ __global__ void topk_moe_wave_cuda(const float *         logits,
         }
         e = topk_moe_warp_minmax<false>(e);
 
+        float p = m;
+        if constexpr (has_bias) {
+            p = -INFINITY;
+#pragma unroll
+            for (int i = 0; i < ept; i++) {
+                p = lane + i * WARP_SIZE == e ? prob[i] : p;
+            }
+            p = topk_moe_warp_minmax<true>(p);
+        }
+
 #pragma unroll
         for (int i = 0; i < ept; i++) {
             if (lane == (e & (WARP_SIZE - 1)) && i == e / WARP_SIZE) {
@@ -526,7 +550,7 @@ __global__ void topk_moe_wave_cuda(const float *         logits,
         }
 
         if (lane == k) {
-            out_w  = m;
+            out_w  = p;
             out_id = e;
         }
     }
@@ -561,15 +585,13 @@ static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
     const int    cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
 
 #if defined(GGML_USE_HIP)
-    if constexpr (!has_bias) {
-        if (cc == GGML_CUDA_CC_VEGA20 && n_expert == 512 && n_expert_used == 10 && n_rows <= TOPK_MOE_ROWS_PER_BLOCK &&
-            !config.delayed_softmax && config.n_groups == 0) {
-            const ggml_cuda_kernel_launch_params wave_params =
-                ggml_cuda_kernel_launch_params(dim3(1, 1, 1), dim3(WARP_SIZE, n_rows, 1), 0, ctx.stream());
-            ggml_cuda_kernel_launch(topk_moe_wave_cuda<512, 10>, wave_params,
-                logits, weights, ids, n_rows, clamp_val, scale_val, config);
-            return;
-        }
+    if (cc == GGML_CUDA_CC_VEGA20 && n_expert == 512 && n_expert_used == 10 && n_rows <= TOPK_MOE_ROWS_PER_BLOCK &&
+        !config.delayed_softmax && config.n_groups == 0) {
+        const ggml_cuda_kernel_launch_params wave_params =
+            ggml_cuda_kernel_launch_params(dim3(1, 1, 1), dim3(WARP_SIZE, n_rows, 1), 0, ctx.stream());
+        ggml_cuda_kernel_launch(topk_moe_wave_cuda<512, 10, has_bias>, wave_params,
+            logits, weights, ids, bias, n_rows, clamp_val, scale_val, config);
+        return;
     }
 #endif // defined(GGML_USE_HIP)
 
