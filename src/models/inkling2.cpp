@@ -172,13 +172,20 @@ std::unique_ptr<llm_graph_context> llama_model_inkling2::build_arch_graph(const 
     return std::make_unique<graph>(params);
 }
 
+static bool inkling_fused_op(const char * name) {
+#ifdef GGML_GFX906_INKLING
+    const char * env = getenv(name);
+    return env == nullptr || atoi(env) != 0;
+#else
+    GGML_UNUSED(name);
+    return false;
+#endif // GGML_GFX906_INKLING
+}
+
 // scale each row down to an L2 norm of at most threshold, after the optional per-channel scale
 ggml_tensor * llama_model_inkling2::graph::clip(ggml_tensor * cur, ggml_tensor * scale, float threshold) {
     // LLAMA_INKLING_CLIP_FUSED=0 restores the old chain
-    static const bool clip_fused = [] {
-        const char * env = getenv("LLAMA_INKLING_CLIP_FUSED");
-        return env == nullptr || atoi(env) != 0;
-    }();
+    static const bool clip_fused = inkling_fused_op("LLAMA_INKLING_CLIP_FUSED");
     if (clip_fused && cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur)) {
         return ggml_clip_rows(ctx0, cur, scale, threshold);
     }
@@ -210,10 +217,7 @@ ggml_tensor * llama_model_inkling2::graph::mix_stack(const std::vector<ggml_tens
 // attention over the depth: mix the earlier block outputs and cur with learned queries
 ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query) {
     // LLAMA_INKLING_MIX_FUSED=0 restores the old chain
-    static const bool mix_fused = [] {
-        const char * env = getenv("LLAMA_INKLING_MIX_FUSED");
-        return env == nullptr || atoi(env) != 0;
-    }();
+    static const bool mix_fused = inkling_fused_op("LLAMA_INKLING_MIX_FUSED");
     if (mix_fused && blocks.size() + 2 <= GGML_MAX_SRC && query->type == GGML_TYPE_F32 && ggml_is_contiguous(query)) {
         std::vector<ggml_tensor *> all(blocks);
         all.push_back(cur);
@@ -226,9 +230,10 @@ ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> 
         }
     }
 
-    ggml_tensor * states = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
-    for (ggml_tensor * block : blocks) {
-        states = ggml_concat(ctx0, ggml_reshape_3d(ctx0, block, n_embd, 1, n_tokens), states, 1);
+    // [norm(b_n-1), ..., norm(b_0), norm(cur)]
+    ggml_tensor * states = mix_stack({cur});
+    if (!blocks.empty()) {
+        states = ggml_concat(ctx0, mix_stack(blocks), states, 1);
     }
 
     // one token needs no copy of the queries
@@ -269,10 +274,7 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
     build_conv_state_store(inp, state, x, n_conv - 1, offset*(n_conv - 1)*ggml_element_size(state));
 
     // LLAMA_INKLING_SCONV_FUSED=0 restores the old chain
-    static const bool sconv_fused = [] {
-        const char * env = getenv("LLAMA_INKLING_SCONV_FUSED");
-        return env == nullptr || atoi(env) != 0;
-    }();
+    static const bool sconv_fused = inkling_fused_op("LLAMA_INKLING_SCONV_FUSED");
     const float scale = 1.0f/sqrtf((dynamic ? 2 : 1)*n_conv + 1);
 
     if (sconv_fused && n_conv == 4 && x->type == GGML_TYPE_F32 && weight->type == GGML_TYPE_F32 && cur->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && ggml_is_contiguous(weight) &&
@@ -301,21 +303,27 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
         }
     }
 
-    return ggml_scale(ctx0, ggml_add(ctx0, cur, out), scale);
+    out = ggml_scale(ctx0, ggml_add(ctx0, cur, out), scale);
+    ggml_build_forward_expand(gf, out);
+
+    return out;
 }
 
 // mix a cross-pass message into a looped layer input: (1 - forget)*cur + gain*message, both gated on cur and message
 ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl) {
     // LLAMA_INKLING_CTRL_FUSED=0 restores the old chain
-    static const bool ctrl_fused = [] {
-        const char * env = getenv("LLAMA_INKLING_CTRL_FUSED");
-        return env == nullptr || atoi(env) != 0;
-    }();
+    static const bool ctrl_fused = inkling_fused_op("LLAMA_INKLING_CTRL_FUSED");
     const bool fused = ctrl_fused && cur->type == GGML_TYPE_F32 && message->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) && ggml_is_contiguous(message) &&
         ggml_are_same_shape(cur, message) && cur->ne[2] == 1 && cur->ne[3] == 1;
 
-    ggml_tensor * gate = fused ? ggml_rms_norm_cat(ctx0, cur, message, 1e-6f) :
-        ggml_concat(ctx0, ggml_rms_norm(ctx0, cur, 1e-6f), ggml_rms_norm(ctx0, message, 1e-6f), 0);
+    ggml_tensor * gate;
+    if (fused) {
+        gate = ggml_rms_norm_cat(ctx0, cur, message, 1e-6f);
+    } else {
+        // cur and message as two rows of one rms_norm, then side by side: [norm(cur); norm(message)]
+        gate = ggml_concat(ctx0, ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens), ggml_reshape_3d(ctx0, message, n_embd, 1, n_tokens), 1);
+        gate = ggml_reshape_2d(ctx0, ggml_rms_norm(ctx0, gate, 1e-6f), 2*n_embd, n_tokens);
+    }
     gate = build_lora_mm(loop.ctrl_down[ctrl], gate);
 
     if (fused) {
@@ -376,10 +384,7 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
     recr = inp->get_recr();
 
     // LLAMA_INKLING_BANDED_ATTN=0 restores the dense bias for prefill
-    static const bool banded_attn = [] {
-        const char * env = getenv("LLAMA_INKLING_BANDED_ATTN");
-        return env == nullptr || atoi(env) != 0;
-    }();
+    static const bool banded_attn = inkling_fused_op("LLAMA_INKLING_BANDED_ATTN");
 
     // banded FA needs a position-contiguous cache (or cyclic SWA ring); small ubatches stay dense for graph reuse
     const auto * attn = inp->get_attn();
@@ -661,6 +666,7 @@ llama_model_inkling2::graph::graph(const llm_graph_params & params) : llm_graph_
 
     std::vector<ggml_tensor *> blocks;
     for (int il = 0; il < n_layer; ++il) {
+        // DSpark target features: the partial block at the layer input
         res->t_layer_inp[il] = cur;
         cur = build_layer(il, il, cur, blocks);
     }
