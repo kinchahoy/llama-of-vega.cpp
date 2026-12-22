@@ -1084,7 +1084,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
         return accum;
     }
-    bool accum_enabled = false;
+    bool    accum_enabled = false;
+    int32_t accum_cap     = 0; // position p is in accum row p % accum_cap
     bool lazy_begun    = false; // begin() left the replay to the next draft()/process()
     std::vector<bool> in_prompt; // cleared by begin(), restored by reset()
 
@@ -1275,8 +1276,12 @@ protected:
         // prefill cost. The target accum is partitioned by sequence, so configured
         // server slots do not disable this path.
         {
-            accum_enabled = llama_set_embeddings_layer_inp_accum(
-                ctx_tgt, (int32_t) llama_n_ctx_seq(ctx_tgt)) != nullptr;
+            accum_cap = (int32_t) llama_n_ctx_seq(ctx_tgt);
+            if (swa_bound > 0) {
+                // trim_pending() keeps swa_bound rows, and one more batch can arrive before the next trim
+                accum_cap = std::min(accum_cap, swa_bound + (int32_t) llama_n_batch(ctx_tgt));
+            }
+            accum_enabled = llama_set_embeddings_layer_inp_accum(ctx_tgt, accum_cap) != nullptr;
             LOG_INF("%s: deferred prompt encode %s\n", __func__, accum_enabled ? "enabled" : "disabled");
         }
     }
@@ -1449,7 +1454,7 @@ public:
                 for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
                     for (int32_t i = 0; i < pc.n; ++i) {
                         float       * dst = features_buf.data() + (size_t) i * n_embd_enc + k * (size_t) n_embd_tgt;
-                        const float * src = accum[k] + (size_t) (pc.p0 + i) * n_embd_tgt;
+                        const float * src = accum[k] + (size_t) ((pc.p0 + i) % accum_cap) * n_embd_tgt;
                         std::memcpy(dst, src, (size_t) n_embd_tgt * sizeof(float));
                     }
                 }

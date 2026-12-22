@@ -428,11 +428,12 @@ private:
     // the target's prefill keeps its cross-ubatch pipeline overlap.
     ggml_backend_buffer_ptr buf_layer_inp_accum;
     float * layer_inp_accum     = nullptr;  // base of buf_layer_inp_accum (pinned), or null
-    int32_t layer_inp_accum_cap = 0;        // capacity in tokens per sequence and region
+    int32_t layer_inp_accum_cap = 0;        // rows per sequence and region, position p is in row p % cap
     int32_t layer_inp_accum_n_seq = 0;
     int64_t layer_inp_accum_ub  = 0;        // ubatch counter for the ring-wrap drain
     std::vector<int32_t> layer_inp_accum_idx; // lid -> region index, or -1
-    std::vector<uint64_t> layer_inp_accum_row_epoch; // [seq][position]
+    std::vector<uint64_t>  layer_inp_accum_row_epoch; // [seq][row]
+    std::vector<llama_pos> layer_inp_accum_row_pos;   // [seq][row], the position each row holds
     uint64_t layer_inp_accum_epoch = 0;
 
     // Per-ubatch readiness events for the accum: recorded on the tap's backend right
@@ -444,8 +445,7 @@ private:
     };
     struct layer_inp_accum_ev {
         std::vector<layer_inp_accum_backend_ev> events;
-        llama_pos pos_end = -1;
-        uint64_t  epoch   = 0;
+        uint64_t epoch = 0;
     };
     std::vector<layer_inp_accum_ev> layer_inp_accum_events;
     size_t layer_inp_accum_ev_next = 0;

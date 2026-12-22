@@ -246,6 +246,7 @@ LLAMA_API void llama_sched_reserve(struct llama_context * ctx);
 
 // Enable (n_tokens_cap > 0) or disable (0) a pinned position-indexed accum buffer
 // for the layer-input taps. Returns the buffer base (or nullptr).
+// The buffer is a ring: position p is in row p % n_tokens_cap.
 LLAMA_API float * llama_set_embeddings_layer_inp_accum(struct llama_context * ctx, int32_t n_tokens_cap);
 // Returns the base of lid's accum region for seq_id (or nullptr). Does NOT synchronize.
 LLAMA_API const float * llama_get_embeddings_layer_inp_accum_seq(

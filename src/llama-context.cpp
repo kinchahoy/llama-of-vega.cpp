@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -2145,6 +2146,7 @@ float * llama_context::set_embeddings_layer_inp_accum(int32_t n_tokens_cap) {
     layer_inp_accum_n_seq = 0;
     layer_inp_accum_idx.assign(cparams.embeddings_layer_inp.size(), -1);
     layer_inp_accum_row_epoch.clear();
+    layer_inp_accum_row_pos.clear();
     layer_inp_accum_epoch = 0;
     tap_readback_waits.clear();
     layer_inp_accum_events_free();
@@ -2197,6 +2199,7 @@ float * llama_context::set_embeddings_layer_inp_accum(int32_t n_tokens_cap) {
     layer_inp_accum_n_seq = n_seq;
     layer_inp_accum_ub  = 0;
     layer_inp_accum_row_epoch.assign((size_t) n_seq * n_tokens_cap, 0);
+    layer_inp_accum_row_pos.assign((size_t) n_seq * n_tokens_cap, -1);
     return layer_inp_accum;
 }
 
@@ -2215,15 +2218,16 @@ const float * llama_context::get_embeddings_layer_inp_accum_seq(uint32_t lid, ll
 uint64_t llama_context::layer_inp_accum_span_epoch(
         llama_seq_id seq_id, llama_pos p0, int32_t n_tokens) const {
     if (seq_id < 0 || seq_id >= layer_inp_accum_n_seq || p0 < 0 || n_tokens <= 0 ||
-            (size_t) p0 + n_tokens > (size_t) layer_inp_accum_cap) {
+            n_tokens > layer_inp_accum_cap) {
         return 0;
     }
 
     uint64_t epoch = 0;
-    const size_t offset = (size_t) seq_id * layer_inp_accum_cap + p0;
+    const size_t offset = (size_t) seq_id * layer_inp_accum_cap;
     for (int32_t i = 0; i < n_tokens; ++i) {
-        const uint64_t row_epoch = layer_inp_accum_row_epoch[offset + i];
-        if (row_epoch == 0) {
+        const size_t   row       = offset + (p0 + i) % layer_inp_accum_cap;
+        const uint64_t row_epoch = layer_inp_accum_row_epoch[row];
+        if (row_epoch == 0 || layer_inp_accum_row_pos[row] != p0 + i) {
             return 0;
         }
         epoch = std::max(epoch, row_epoch);
@@ -3583,12 +3587,13 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
         size_t       n;
     };
     std::vector<accum_run> accum_runs;
+    bool accum_contiguous = true; // one sequence with consecutive positions, a ring wrap is allowed
 
     // M-RoPE text rows carry the text position in the first section.
     bool accum_ok = layer_inp_accum && ubatch.pos && ubatch.n_pos >= 1 && n_tokens >= 1;
     for (size_t i = 0; accum_ok && i < n_tokens; ++i) {
         const llama_pos pos = ubatch.pos[i];
-        if (pos < 0 || pos >= layer_inp_accum_cap || ubatch.n_seq_id[i] <= 0) {
+        if (pos < 0 || ubatch.n_seq_id[i] <= 0) {
             accum_ok = false;
             break;
         }
@@ -3603,9 +3608,15 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
             if (ubatch.n_seq_id[i] == 1 && !accum_runs.empty()) {
                 auto & last = accum_runs.back();
                 if (last.seq_id == seq_id && last.i0 + last.n == i && last.p0 + (llama_pos) last.n == pos) {
-                    last.n++;
-                    continue;
+                    if (pos % layer_inp_accum_cap != 0) {
+                        last.n++;
+                        continue;
+                    }
+                } else {
+                    accum_contiguous = false;
                 }
+            } else if (!accum_runs.empty()) {
+                accum_contiguous = false;
             }
             accum_runs.push_back({seq_id, pos, i, 1});
         }
@@ -3645,8 +3656,8 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
 
         const bool layer_accum_ok = accum_ok && layer_inp_accum_idx[il] >= 0 &&
                                     row_floats == model.hparams.n_embd;
-        // A prompt chunk that lands in the accum as one run is read from there only, so skip its second D2H copy.
-        if (!(layer_accum_ok && accum_runs.size() == 1 && n_tokens >= 16)) {
+        // A prompt chunk that lands in the accum in one piece is read from there only, so skip its second D2H copy.
+        if (!(layer_accum_ok && accum_contiguous && n_tokens >= 16)) {
             // Tensor-split backends require a zero source offset.
             ggml_backend_tensor_get_async(backend, t, embd_layer_inp[il].data + dst_offset, 0, nbytes);
         }
@@ -3657,7 +3668,7 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
                 const size_t region_seq =
                     (size_t) layer_inp_accum_idx[il] * layer_inp_accum_n_seq + run.seq_id;
                 float * dst = layer_inp_accum +
-                    (region_seq * layer_inp_accum_cap + run.p0) * row_floats;
+                    (region_seq * layer_inp_accum_cap + run.p0 % layer_inp_accum_cap) * row_floats;
                 ggml_backend_tensor_get_async(backend, t, dst, run.i0 * row_bytes, run.n * row_bytes);
             }
             accum_wrote = true;
@@ -3714,19 +3725,16 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
             }
 
             if (!ev.events.empty()) {
-                ev.pos_end = -1;
-                ev.epoch   = ++layer_inp_accum_epoch;
+                ev.epoch = ++layer_inp_accum_epoch;
                 for (auto & backend_ev : ev.events) {
                     ggml_backend_event_record(backend_ev.event, backend_ev.backend);
                 }
 
                 if (accum_complete) {
                     for (const auto & run : accum_runs) {
-                        const size_t row = (size_t) run.seq_id * layer_inp_accum_cap + run.p0;
+                        const size_t row = (size_t) run.seq_id * layer_inp_accum_cap + run.p0 % layer_inp_accum_cap;
                         std::fill_n(layer_inp_accum_row_epoch.begin() + row, run.n, ev.epoch);
-                        if (run.seq_id == 0) {
-                            ev.pos_end = std::max(ev.pos_end, run.p0 + (llama_pos) run.n);
-                        }
+                        std::iota(layer_inp_accum_row_pos.begin() + row, layer_inp_accum_row_pos.begin() + row + run.n, run.p0);
                     }
                 }
 

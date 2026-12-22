@@ -1120,14 +1120,18 @@ struct ggml_backend_cuda_buffer_context {
     static constexpr size_t staged_memcpy_chunk_size =   1 * 1024 * 1024;
 
     struct upload_chunk {
-        void       * dst;
-        const void * src;
+        char       * dst;
+        const char * src;
         size_t       n;
+        size_t       n_rows;
+        size_t       stride_src;
     };
 
     static void upload_memcpy(void * user_data) {
         auto * c = (upload_chunk *) user_data;
-        memcpy(c->dst, c->src, c->n);
+        for (size_t r = 0; r < c->n_rows; r++) {
+            memcpy(c->dst + r*c->n, c->src + r*c->stride_src, c->n);
+        }
     }
 
     std::mutex   staged_mutex;
@@ -1158,22 +1162,32 @@ struct ggml_backend_cuda_buffer_context {
             }
         }
 
+        // pack short rows into one chunk: a callback and a copy per row takes minutes for MoE weights split by row
         const size_t chunk_size     = std::min(row_size, staged_memcpy_chunk_size);
         const size_t chunks_per_row = (row_size + chunk_size - 1) / chunk_size;
+        const size_t rows_per_chunk = staged_memcpy_chunk_size / chunk_size;
+        const size_t n_row_groups   = (n_rows + rows_per_chunk - 1) / rows_per_chunk;
         std::vector<upload_chunk> chunks;
-        chunks.reserve(n_rows * chunks_per_row);
+        chunks.reserve(n_row_groups * chunks_per_row);
 
         cudaStream_t strm[2] = { stream, staged_stream };
 
-        for (size_t r = 0; r < n_rows; r++) {
+        for (size_t g = 0; g < n_row_groups; g++) {
+            const size_t r  = g*rows_per_chunk;
+            const size_t nr = std::min(rows_per_chunk, n_rows - r);
             for (size_t c = 0; c < chunks_per_row; c++) {
                 const size_t nbytes = std::min(chunk_size, row_size - c*chunk_size);
-                const int s = (r*chunks_per_row + c) % 2;
-                char *    h = staged_host_buf + s*chunk_size;
+                const int s = (g*chunks_per_row + c) % 2;
+                char *    h = staged_host_buf + s*staged_memcpy_chunk_size;
+                char *    d = dst + r*stride_dst + c*chunk_size;
 
-                chunks.push_back({ h, src + r*stride_src + c*chunk_size, nbytes });
+                chunks.push_back({ h, src + r*stride_src + c*chunk_size, nbytes, nr, stride_src });
                 CUDA_CHECK(cudaLaunchHostFunc(strm[s], upload_memcpy, &chunks.back()));
-                CUDA_CHECK(cudaMemcpyAsync(dst + r*stride_dst + c*chunk_size, h, nbytes, cudaMemcpyHostToDevice, strm[s]));
+                if (nr == 1) {
+                    CUDA_CHECK(cudaMemcpyAsync(d, h, nbytes, cudaMemcpyHostToDevice, strm[s]));
+                } else {
+                    CUDA_CHECK(cudaMemcpy2DAsync(d, stride_dst, h, nbytes, nbytes, nr, cudaMemcpyHostToDevice, strm[s]));
+                }
             }
         }
 
