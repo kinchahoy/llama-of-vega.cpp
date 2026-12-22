@@ -29,7 +29,6 @@
 #include "ggml-cuda/cumsum.cuh"
 #include "ggml-cuda/diag.cuh"
 #include "ggml-cuda/fattn.cuh"
-#include "ggml-cuda/fattn-banded.cuh"
 #include "ggml-cuda/fusion.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/getrows.cuh"
@@ -38,7 +37,7 @@
 #include "ggml-cuda/mm.cuh"
 #include "ggml-cuda/mmid.cuh"
 #include "ggml-cuda/mmq.cuh"
-#include "ggml-cuda/q8_repack/repack.cuh"
+#include "ggml-cuda/gfx906/repack/repack.cuh"
 #include "ggml-cuda/mmq-few.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/norm.cuh"
@@ -66,10 +65,7 @@
 #include "ggml-cuda/gla.cuh"
 #include "ggml-cuda/gated_delta_net.cuh"
 #include "ggml-cuda/dsv4-hc.cuh"
-#include "ggml-cuda/clip-rows.cuh"
-#include "ggml-cuda/res-mix.cuh"
-#include "ggml-cuda/loop-ctrl.cuh"
-#include "ggml-cuda/sconv-res.cuh"
+#include "ggml-cuda/gfx906/inkling/inkling.cuh"
 #include "ggml-cuda/set.cuh"
 #include "ggml-cuda/set-rows.cuh"
 #include "ggml-cuda/pad_reflect_1d.cuh"
@@ -1612,31 +1608,7 @@ struct ggml_backend_cuda_comm_context {
     }
 };
 
-// Split entry points for the meta backend's fused lane dispatch.
-//   returns < 0 : not eligible, caller must use ggml_backend_comm_allreduce_tensor
-//   returns   0 : eligible, nothing to launch
-//   returns > 0 : number of ranks the caller must issue via launch_rank
-static bool ggml_backend_cuda_comm_try_allreduce_internal(ggml_backend_cuda_comm_context * comm_ctx, struct ggml_tensor ** tensors);
-
-static int ggml_backend_cuda_comm_allreduce_prepare(void * comm_ctx_v, struct ggml_tensor ** tensors) {
-    if (comm_ctx_v == nullptr) {
-        return -1;
-    }
-    auto * comm_ctx = static_cast<ggml_backend_cuda_comm_context *>(comm_ctx_v);
-    // The host-staged chunked kernel stages inside the kernel, so it is safe to prepare ahead of the lanes.
-    if (comm_ctx->ar_pipeline != nullptr && comm_ctx->try_allreduce == ggml_backend_cuda_comm_try_allreduce_internal) {
-        const int nr = ggml_cuda_ar_prepare(comm_ctx->ar_pipeline, comm_ctx->backends.data(), tensors);
-        if (nr > 0) {
-            return nr;
-        }
-    }
-    return -1;
-}
-
-static void ggml_backend_cuda_comm_allreduce_launch_rank(void * comm_ctx_v, int rank) {
-    auto * comm_ctx = static_cast<ggml_backend_cuda_comm_context *>(comm_ctx_v);
-    ggml_cuda_ar_launch_rank(comm_ctx->ar_pipeline, rank);
-}
+#include "tp/comm-split.cuh"
 
 #ifdef GGML_USE_NCCL
 // AllReduce via NCCL. F32 tensors are reduced as FP32 if they are small and as BF16 if they are large
@@ -2076,119 +2048,7 @@ ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {
 //    return buffer->buft->iface.get_name == ggml_backend_cuda_host_buffer_type_name;
 //}
 
-// One entry would do. Measured on Qwen3.6-35B-A3B and Qwen3-14B, the hit count is
-// identical at a bound of 1, 2, 4, 8, 16 and 32: an activation is consumed by the
-// matmuls immediately following it - q/k/v read one attn_norm back to back - so the
-// reuse distance is one and further slots never serve a request. Decode throughput is
-// flat across those bounds too, checked in both ascending and descending order because
-// a single-direction sweep showed an ordering that turned out to be position in the run
-// rather than the bound.
-//
-// So the bound is chosen on memory, the only thing that varies with it. It caps the
-// entry COUNT while entry size scales with ubatch: eight entries reach 153 MiB per
-// device at -ub 8192 against 9.7 MiB at -ub 512. Two keeps that at about 39 MiB while
-// leaving a spare slot for a graph that interleaves two activations.
-#define GGML_CUDA_Q8_1_CACHE_MAX_ENTRIES 4
-
-// Hand back the quantized copy of src1 made earlier in this graph evaluation, or
-// allocate a fresh buffer and report a miss so the caller quantizes into it. The
-// variant separates layouts that are not interchangeable (mmvq row-wise vs each
-// mmq ds layout), since only identical layouts may be shared.
-//
-// Reuse is sound because ggml-alloc keeps a tensor's buffer live until its last
-// consumer has run, so while a pending matmul still names src1 nothing else can
-// have written over it. Evicted buffers are likewise safe: the kernel consuming
-// one is enqueued before the buffer returns to the pool, and the pool hands it
-// out again only on the same stream, so any reuse is sequenced after that read.
-char * ggml_cuda_q8_1_cache_acquire(
-        ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const int variant,
-        const int64_t ne_padded, const int64_t s11, const int64_t s12, const int64_t s13,
-        const size_t nbytes, bool & hit, bool * pressure) {
-    hit = false;
-    if (pressure) {
-        *pressure = false;
-    }
-
-    if (!src1) {
-        return nullptr;
-    }
-
-    static const bool q8_cache_view = []() {
-        const char * env = getenv("GGML_CUDA_Q8_CACHE_VIEW");
-        return env == nullptr || atoi(env) != 0;
-    }();
-    const ggml_tensor * cache_key = src1;
-    if (q8_cache_view) {
-        // Walk pure metadata views/reshapes so reshaped consumers share the cached quantization.
-        while (cache_key->view_src != nullptr &&
-                (cache_key->op == GGML_OP_VIEW || cache_key->op == GGML_OP_RESHAPE)) {
-            cache_key = cache_key->view_src;
-        }
-    }
-
-    for (const ggml_backend_cuda_context::q8_1_cache_entry & e : ctx.q8_1_cache) {
-        if (e.src1 == cache_key && e.data == src1->data && e.variant == variant &&
-            e.ne_padded == ne_padded && e.nbytes == nbytes &&
-            e.stride[0] == s11 && e.stride[1] == s12 && e.stride[2] == s13 &&
-            e.ne[0] == src1->ne[0] && e.ne[1] == src1->ne[1] &&
-            e.ne[2] == src1->ne[2] && e.ne[3] == src1->ne[3]) {
-            hit = true;
-            ctx.q8_1_cache_hits++;
-            return e.buf;
-        }
-    }
-
-    ctx.q8_1_cache_misses++;
-
-    // Drop the oldest entries first, which are the ones furthest from any node
-    // still to be executed and so the least likely to be asked for again.
-    while (ctx.q8_1_cache.size() >= GGML_CUDA_Q8_1_CACHE_MAX_ENTRIES) {
-        ctx.q8_1_cache.erase(ctx.q8_1_cache.begin());
-    }
-
-    ggml_backend_cuda_context::q8_1_cache_entry e;
-    e.alloc = std::make_unique<ggml_cuda_pool_alloc<char>>(ctx.pool());
-    e.buf   = e.alloc->try_alloc(nbytes);
-
-    // A second cached activation is optional. Under memory pressure, release the
-    // least-recent entry and retry instead of turning this optimization into a
-    // fail-fast allocation. Reusing the released pool buffer remains ordered on
-    // the same stream, as described above.
-    while (!e.buf && !ctx.q8_1_cache.empty()) {
-        ctx.q8_1_cache.erase(ctx.q8_1_cache.begin());
-        if (!ctx.q8_1_cache_pressure_logged) {
-            GGML_LOG_WARN(GGML_CUDA_NAME " q8_1 cache[%d]: allocation did not fit; "
-                    "evicting a cached activation and retrying\n", ctx.device);
-            ctx.q8_1_cache_pressure_logged = true;
-        }
-        e.buf = e.alloc->try_alloc(nbytes);
-    }
-
-    if (!e.buf) {
-        if (pressure) {
-            *pressure = true;
-        }
-        return nullptr;
-    }
-    e.src1      = cache_key;
-    e.data      = src1->data;
-    e.ne[0]     = src1->ne[0];
-    e.ne[1]     = src1->ne[1];
-    e.ne[2]     = src1->ne[2];
-    e.ne[3]     = src1->ne[3];
-    e.stride[0] = s11;
-    e.stride[1] = s12;
-    e.stride[2] = s13;
-    e.ne_padded = ne_padded;
-    e.nbytes    = nbytes;
-    e.variant   = variant;
-
-    char * buf = e.buf;
-    ctx.q8_1_cache.push_back(std::move(e));
-    ctx.q8_1_cache_peak = std::max(ctx.q8_1_cache_peak, ctx.q8_1_cache.size());
-
-    return buf;
-}
+#include "gfx906/ops/q8-1-cache.cuh"
 
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
     switch (dst->op) {
@@ -2490,9 +2350,6 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_FLASH_ATTN_EXT:
             ggml_cuda_flash_attn_ext(ctx, dst);
             break;
-        case GGML_OP_FLASH_ATTN_EXT_BANDED:
-            ggml_cuda_flash_attn_ext_banded(ctx, dst);
-            break;
         case GGML_OP_CROSS_ENTROPY_LOSS:
             ggml_cuda_cross_entropy_loss(ctx, dst);
             break;
@@ -2517,20 +2374,13 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_DSV4_HC_MIX:
             ggml_cuda_op_dsv4_hc_mix(ctx, dst);
             break;
+        case GGML_OP_FLASH_ATTN_EXT_BANDED:
         case GGML_OP_CLIP_ROWS:
-            ggml_cuda_op_clip_rows(ctx, dst);
-            break;
         case GGML_OP_RES_MIX:
-            ggml_cuda_op_res_mix(ctx, dst);
-            break;
         case GGML_OP_LOOP_GATE:
-            ggml_cuda_op_loop_gate(ctx, dst);
-            break;
         case GGML_OP_RMS_NORM_CAT:
-            ggml_cuda_op_rms_norm_cat(ctx, dst);
-            break;
         case GGML_OP_SCONV_RES:
-            ggml_cuda_op_sconv_res(ctx, dst);
+            ggml_cuda_inkling_compute(ctx, dst);
             break;
         case GGML_OP_DSV4_HC_POST:
             ggml_cuda_op_dsv4_hc_post(ctx, dst);
@@ -4499,45 +4349,19 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 op->src[2]->ne[0] == hc_dim && n_lo > 0 && n_lo % 32 == 0 &&
                 op->src[4]->ne[0] == n_lo && op->src[4]->ne[1] == hc_dim && op->src[4]->ne[0] <= 512;
         }
+        case GGML_OP_FLASH_ATTN_EXT_BANDED:
         case GGML_OP_CLIP_ROWS:
-            return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]) &&
-                (op->src[1] == nullptr || (op->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[1]))) &&
-                op->src[0]->ne[0] <= 1024;
+        case GGML_OP_RES_MIX:
         case GGML_OP_LOOP_GATE:
-        case GGML_OP_RMS_NORM_CAT: {
-            for (int i = 0; i < GGML_MAX_SRC && op->src[i]; ++i) {
-                if (op->src[i]->type != GGML_TYPE_F32 || !ggml_is_contiguous(op->src[i])) {
-                    return false;
-                }
-            }
-            return op->type == GGML_TYPE_F32 && ggml_is_contiguous(op);
-        }
+        case GGML_OP_RMS_NORM_CAT:
         case GGML_OP_SCONV_RES:
-            for (int i = 0; i < GGML_MAX_SRC && op->src[i]; ++i) {
-                if (op->src[i]->type != GGML_TYPE_F32 || !ggml_is_contiguous(op->src[i])) {
-                    return false;
-                }
-            }
-            return op->type == GGML_TYPE_F32 && ggml_is_contiguous(op) && op->src[1]->ne[0] == 4;
-        case GGML_OP_RES_MIX: {
-            if (op->type != GGML_TYPE_F32 || op->src[0]->type != GGML_TYPE_F32 || !ggml_is_contiguous(op->src[0])) {
-                return false;
-            }
-            for (int i = 1; i < GGML_MAX_SRC && op->src[i]; ++i) {
-                if (op->src[i]->type != GGML_TYPE_F32 || !ggml_is_contiguous(op->src[i])) {
-                    return false;
-                }
-            }
-            return true;
-        }
+            return ggml_cuda_inkling_supports_op(dev_ctx->device, op);
         case GGML_OP_DSV4_HC_POST:
             return (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_BF16) &&
                 op->src[0]->type == op->type && op->src[1]->type == op->type && op->src[2]->type == op->type &&
                 (op->src[3] == nullptr || op->src[3]->type == op->type);
         case GGML_OP_FLASH_ATTN_EXT:
             return ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);
-        case GGML_OP_FLASH_ATTN_EXT_BANDED:
-            return ggml_cuda_flash_attn_ext_banded_supported(dev_ctx->device, op);
         case GGML_OP_FILL:
             // BF16 is needed by the generic reduction of BF16 partial sums in the meta backend (the NCCL path takes F32 only)
             return op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_BF16;
@@ -4748,63 +4572,7 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
-// Turn this backend's own graph cache off for good.
-// An owner that records and replays a whole token per lane calls it, because the per-subgraph captures underneath cover the same kernels and never amortize.
-bool ggml_backend_cuda_ar_slab_mark(ggml_backend_t backend, ggml_tensor * t);
-
-static void ggml_backend_cuda_graph_cache_disable(ggml_backend_t backend) {
-#ifdef USE_CUDA_GRAPH
-    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
-    cuda_ctx->graphs_owner_disabled = true;
-#else
-    GGML_UNUSED(backend);
-#endif
-}
-
-// Begin recording every kernel this thread issues on `backend`'s stream.
-// ThreadLocal mode so the N lanes can capture their own streams concurrently.
-static bool ggml_backend_cuda_token_capture_begin(ggml_backend_t backend) {
-    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
-    ggml_cuda_set_device(cuda_ctx->device);
-    g_cuda_outer_capture = true;
-    if (cudaStreamBeginCapture(cuda_ctx->stream(), AR_CAPTURE_MODE_TL) != cudaSuccess) {
-        g_cuda_outer_capture = false;
-        return false;
-    }
-    return true;
-}
-
-// Finish the recording and instantiate it. Returns nullptr on failure, in which
-// case the caller must fall back to ordinary per-subgraph dispatch.
-static void * ggml_backend_cuda_token_capture_end(ggml_backend_t backend) {
-    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
-    cudaGraph_t captured = nullptr;
-    const cudaError_t e = cudaStreamEndCapture(cuda_ctx->stream(), &captured);
-    g_cuda_outer_capture = false;
-    if (e != cudaSuccess || captured == nullptr) {
-        return nullptr;
-    }
-    cudaGraphExec_t exec = nullptr;
-    if (cudaGraphInstantiate(&exec, captured, nullptr, nullptr, 0) != cudaSuccess) {
-        CUDA_CHECK(cudaGraphDestroy(captured));
-        return nullptr;
-    }
-    CUDA_CHECK(cudaGraphDestroy(captured));
-    return (void *) exec;
-}
-
-static void ggml_backend_cuda_token_graph_launch(ggml_backend_t backend, void * exec) {
-    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
-    ggml_cuda_set_device(cuda_ctx->device);
-    CUDA_CHECK(cudaGraphLaunch((cudaGraphExec_t) exec, cuda_ctx->stream()));
-}
-
-static void ggml_backend_cuda_token_graph_free(ggml_backend_t backend, void * exec) {
-    GGML_UNUSED(backend);
-    if (exec != nullptr) {
-        CUDA_CHECK(cudaGraphExecDestroy((cudaGraphExec_t) exec));
-    }
-}
+#include "tp/token-graph.cuh"
 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);

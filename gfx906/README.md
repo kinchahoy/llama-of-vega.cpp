@@ -2,6 +2,22 @@
 
 `llama-of-vega.cpp` (`main` branch, upstream base `927f2a29a`) tuned for two 32 GiB AMD gfx906 GPUs (**ROCm0 = MI60**, **ROCm1 = MI50**). Primary targets: Qwen4-35B-A3B, Qwen3.8-27B Q8_0, Qwen3.8 Flash Next, Muse Glimmer 1.5, Mistral 5 Nano, and Gemma 4 at long context and 1-4 parallel slots.
 
+## Code layout
+
+The folder says where the code was tuned and tested, the guard in the code says where it can run.
+
+| Path | Contents |
+| --- | --- |
+| `ggml/src/ggml-cuda/gfx906/repack/` | repacked weights and their kernels (gfx906 only) |
+| `ggml/src/ggml-cuda/gfx906/{attention,gdn,moe,gemm,ops}/` | attention tile kernel, delta-net, MoE routing, F32 GEMM, fusion and small ops |
+| `ggml/src/ggml-cuda/gfx906/inkling/` | Inkling 2 fused ops, dispatch in `inkling.cuh`; `-DGGML_GFX906_INKLING=OFF` leaves them out |
+| `ggml/src/ggml-cuda/tp/` | tensor-parallel parts of the CUDA backend, not specific to gfx906 |
+| `ggml/src/fork/`, `src/fork/`, `common/fork/` | host code of the fork: meta backend, allocator, accum ring, draft replay, Inkling op builders |
+
+- A file `x.inc` or `x.cuh` that starts with "part of y, included there" is compiled as part of y. The include line is the only thing left in the upstream file.
+- `fattn-tile.cuh`, `gated_delta_net.cu` and `top-k.cu` hold the unchanged upstream text for CUDA and include our copy for HIP. Upstream changes to them merge without a conflict but have no effect on HIP. Run `gfx906/scripts/check_copies.sh <upstream-commit> -p` after each merge and port what is useful.
+- Put new fork code in these folders and keep only the call in the upstream file.
+
 ## Build
 
 Use a TheRock ROCm environment with `GGML_HIP_MAX_ILP=ON` (default; applies `max-ilp` per file except `mmvq.cu`, where it slows unrepacked Inkling - do not pass it globally in `CMAKE_HIP_FLAGS`). Never rename a build directory (`RUNPATH` is absolute); point `build-current` / `build-previous` symlinks instead.

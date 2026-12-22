@@ -154,54 +154,7 @@ static void ggml_backend_meta_device_get_props(ggml_backend_dev_t dev, ggml_back
     }
 }
 
-struct ggml_backend_meta_event_context {
-    std::vector<ggml_backend_event_t> simple_events;
-};
-
-static ggml_backend_event_t ggml_backend_meta_device_event_new(ggml_backend_dev_t dev) {
-    GGML_ASSERT(ggml_backend_dev_is_meta(dev));
-    const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
-    auto * ev_ctx = new ggml_backend_meta_event_context();
-    ev_ctx->simple_events.reserve(meta_dev_ctx->simple_devs.size());
-    for (ggml_backend_dev_t simple_dev : meta_dev_ctx->simple_devs) {
-        ggml_backend_event_t simple_ev = ggml_backend_event_new(simple_dev);
-        if (simple_ev == nullptr) {
-            for (ggml_backend_event_t e : ev_ctx->simple_events) {
-                ggml_backend_event_free(e);
-            }
-            delete ev_ctx;
-            return nullptr;
-        }
-        ev_ctx->simple_events.push_back(simple_ev);
-    }
-    return new ggml_backend_event{dev, ev_ctx};
-}
-
-static void ggml_backend_meta_device_event_free(ggml_backend_dev_t /*dev*/, ggml_backend_event_t event) {
-    auto * ev_ctx = (ggml_backend_meta_event_context *) event->context;
-    for (ggml_backend_event_t e : ev_ctx->simple_events) {
-        ggml_backend_event_free(e);
-    }
-    delete ev_ctx;
-    delete event;
-}
-
-static void ggml_backend_meta_device_event_synchronize(ggml_backend_dev_t /*dev*/, ggml_backend_event_t event) {
-    auto * ev_ctx = (ggml_backend_meta_event_context *) event->context;
-    for (ggml_backend_event_t e : ev_ctx->simple_events) {
-        ggml_backend_event_synchronize(e);
-    }
-}
-
-static bool ggml_backend_meta_device_event_query(ggml_backend_dev_t /*dev*/, ggml_backend_event_t event) {
-    auto * ev_ctx = (ggml_backend_meta_event_context *) event->context;
-    for (ggml_backend_event_t e : ev_ctx->simple_events) {
-        if (e->device->iface.event_query != nullptr && !e->device->iface.event_query(e->device, e)) {
-            return false;
-        }
-    }
-    return true;
-}
+#include "fork/meta-events.inc"
 
 static ggml_backend_t ggml_backend_meta_device_init_backend(ggml_backend_dev_t dev, const char * params);
 
@@ -328,42 +281,7 @@ static bool ggml_backend_meta_device_supports_buft(ggml_backend_dev_t dev, ggml_
     return true;
 }
 
-static const char * ggml_backend_meta_reg_get_name(ggml_backend_reg_t) {
-    return "Meta";
-}
-
-static size_t ggml_backend_meta_reg_get_device_count(ggml_backend_reg_t) {
-    return 0;
-}
-
-static ggml_backend_dev_t ggml_backend_meta_reg_get_device(ggml_backend_reg_t, size_t) {
-    return nullptr;
-}
-
-static bool ggml_backend_meta_argmax_rows(ggml_backend_t backend, const ggml_tensor * tensor, int32_t * out_ids);
-
-static void * ggml_backend_meta_reg_get_proc_address(ggml_backend_reg_t, const char * name) {
-    if (strcmp(name, "ggml_backend_dev_get_extra_bufts") == 0) {
-        return (void *) ggml_backend_meta_device_get_extra_bufts;
-    }
-    if (strcmp(name, "ggml_backend_meta_argmax_rows") == 0) {
-        return (void *) ggml_backend_meta_argmax_rows;
-    }
-    return nullptr;
-}
-
-static const ggml_backend_reg_i ggml_backend_meta_reg_iface = {
-    /* .get_name          = */ ggml_backend_meta_reg_get_name,
-    /* .get_device_count  = */ ggml_backend_meta_reg_get_device_count,
-    /* .get_device        = */ ggml_backend_meta_reg_get_device,
-    /* .get_proc_address  = */ ggml_backend_meta_reg_get_proc_address,
-};
-
-static ggml_backend_reg ggml_backend_meta_reg = {
-    /* .api_version = */ GGML_BACKEND_API_VERSION,
-    /* .iface       = */ ggml_backend_meta_reg_iface,
-    /* .context     = */ nullptr,
-};
+#include "fork/meta-reg.inc"
 
 static const ggml_backend_device_i ggml_backend_meta_device_iface = {
     /* .get_name             = */ ggml_backend_meta_device_get_name,
@@ -634,51 +552,7 @@ static ggml_backend_buffer_type_t ggml_backend_meta_device_get_host_buffer_type(
     return host_buft;
 }
 
-static ggml_backend_buffer_type_t * ggml_backend_meta_device_get_extra_bufts(ggml_backend_dev_t dev) {
-    GGML_ASSERT(ggml_backend_dev_is_meta(dev));
-    const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
-    const size_t n_bufs = meta_dev_ctx->simple_devs.size();
-
-    static std::mutex mutex;
-    static std::map<ggml_backend_dev_t, std::vector<ggml_backend_buffer_type_t>> cache;
-    std::lock_guard<std::mutex> lock(mutex);
-
-    auto & result = cache[dev];
-    if (!result.empty()) {
-        return result.data();
-    }
-
-    // fetch each lane's NULL-terminated extra buft list once
-    std::vector<std::vector<ggml_backend_buffer_type_t>> per_lane(n_bufs);
-    size_t n_slots = SIZE_MAX;
-    for (size_t k = 0; k < n_bufs; k++) {
-        ggml_backend_dev_t simple_dev = meta_dev_ctx->simple_devs[k];
-        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(simple_dev);
-        auto fn = reg ? (ggml_backend_dev_get_extra_bufts_t)
-            ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_extra_bufts") : nullptr;
-        if (fn != nullptr) {
-            for (ggml_backend_buffer_type_t * e = fn(simple_dev); e != nullptr && *e != nullptr; e++) {
-                per_lane[k].push_back(*e);
-            }
-        }
-        n_slots = std::min(n_slots, per_lane[k].size());
-    }
-
-    // slot-wise composition: repack on EVERY lane, or not offered at all
-    for (size_t s = 0; s < n_slots; s++) {
-        std::vector<ggml_backend_buffer_type_t> slot_bufts;
-        slot_bufts.reserve(n_bufs);
-        for (size_t k = 0; k < n_bufs; k++) {
-            slot_bufts.push_back(per_lane[k][s]);
-        }
-        result.push_back(ggml_backend_meta_buffer_type_from_simple(dev, std::move(slot_bufts), /*repack=*/true));
-    }
-
-    result.push_back(nullptr);
-    GGML_LOG_DEBUG("meta extra bufts: dev=%p n_bufs=%zu n_slots=%zu result[0]=%s\n",
-        (void *) dev, n_bufs, n_slots, result.size() > 1 ? ggml_backend_buft_name(result[0]) : "(none)");
-    return result.data();
-}
+#include "fork/meta-extra-bufts.inc"
 
 //
 // meta backend buffer
@@ -803,56 +677,7 @@ static int ggml_backend_meta_view_slab_dim(const struct ggml_tensor * view, cons
 
 static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(const struct ggml_tensor * tensor, bool assume_sync);
 
-// A statically allocated MIRRORED tensor may name the lanes that hold a copy in nr[1], a bit per lane, with 0 meaning every lane.
-// Only leaf tensors outside a compute buffer honor it, because a compute tensor inherits its sources' split state and must still exist on every lane.
-static uint32_t ggml_backend_meta_mirror_lane_mask(const ggml_backend_meta_split_state & split_state, const struct ggml_tensor * tensor) {
-    if (split_state.axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED || split_state.n_segments != 1) {
-        return 0;
-    }
-    if (tensor->op != GGML_OP_NONE || tensor->view_src != nullptr || tensor->buffer == nullptr ||
-            ggml_backend_buffer_get_usage(tensor->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
-        return 0;
-    }
-    return split_state.nr[1];
-}
-
-// True when lane j holds no copy of the MIRRORED tensor that owns this tensor's data, so reads, writes and compute must not touch that lane.
-// A view carries its full shape on every lane, so presence is decided by the view root, which is where the mask left an empty tensor.
-static bool ggml_backend_meta_mirror_lane_absent(const struct ggml_tensor * tensor, size_t j) {
-    const ggml_tensor * root = tensor;
-    while (root->view_src != nullptr) {
-        root = root->view_src;
-    }
-    if (ggml_nelements(root) == 0 || root->buffer == nullptr || !ggml_backend_buffer_is_meta(root->buffer)) {
-        return false;
-    }
-    const ggml_tensor * simple_root = ggml_backend_meta_buffer_simple_tensor(root, j);
-    return simple_root != nullptr && ggml_nelements(simple_root) == 0;
-}
-
-// Ops that read whole rows. Keep in sync with the cases that route to handle_per_row below.
-// A source split along axis 0 holds only part of each row, so the backend gathers it first.
-static bool ggml_backend_meta_op_needs_full_rows(const struct ggml_tensor * tensor) {
-    switch (tensor->op) {
-        case GGML_OP_SUM_ROWS:
-        case GGML_OP_CUMSUM:
-        case GGML_OP_MEAN:
-        case GGML_OP_ARGMAX:
-        case GGML_OP_COUNT_EQUAL:
-        case GGML_OP_NORM:
-        case GGML_OP_RMS_NORM:
-        case GGML_OP_RMS_NORM_BACK:
-        case GGML_OP_GROUP_NORM:
-        case GGML_OP_L2_NORM:
-        case GGML_OP_ARGSORT:
-        case GGML_OP_TOP_K:
-        case GGML_OP_CROSS_ENTROPY_LOSS:
-        case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
-            return true;
-        default:
-            return false;
-    }
-}
+#include "fork/meta-split-rules.inc"
 
 static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         ggml_backend_meta_simple_tensor_container & stc, const struct ggml_tensor * tensor, bool assume_sync) {
@@ -2526,142 +2351,7 @@ static ggml_guid_t ggml_backend_meta_guid() {
     return &guid;
 }
 
-// Persistent worker pool that issues one lane's graph_compute_async per thread, so all
-// lanes of a subgraph start together instead of in device order. See the comment on
-// ggml_backend_meta_context::parallel_dispatch for the measurement that motivates it.
-//
-// Wait strategy: a SHORT bounded spin to catch the fast case without a syscall, then BLOCK
-// on a condition variable. An earlier version spun indefinitely, which pegged one core per
-// worker - 7 of 16 cores at 8 lanes - because the idle gap between fork-joins is roughly
-// token_time/n_subgraphs, on the order of 160 us. That is far too long to busy-wait, and
-// it is antisocial on a shared machine. The ~5-10 us wake cost is small against the
-// per-lane issue cost the pool exists to overlap (about 200 us of stagger at 8 lanes).
-//
-// Thread safety: ggml_cuda_set_device resolves the current device through cudaGetDevice,
-// which is thread-local in the CUDA/HIP runtime, and every per-lane backend owns its own
-// context, streams, graph cache and memory pool. Lanes therefore share no mutable state.
-struct ggml_backend_meta_lane_dispatcher {
-    struct job {
-        ggml_backend_t backend = nullptr;
-        ggml_cgraph *  cgraph  = nullptr;
-        ggml_status    status  = GGML_STATUS_SUCCESS;
-    };
-
-    std::vector<std::thread> workers;
-    std::vector<job>         jobs;
-    std::atomic<uint64_t>    generation{0};
-    std::atomic<uint32_t>    remaining{0};
-    std::atomic<bool>        stop{false};
-
-    std::mutex              mtx;
-    std::condition_variable cv_work;   // main -> workers
-    std::condition_variable cv_done;   // workers -> main
-
-    static const int spin_iters = 512;
-
-    ~ggml_backend_meta_lane_dispatcher() { shutdown(); }
-
-    void shutdown() {
-        if (workers.empty()) {
-            return;
-        }
-        {
-            std::lock_guard<std::mutex> lk(mtx);
-            stop.store(true, std::memory_order_release);
-            generation.fetch_add(1, std::memory_order_release);
-        }
-        cv_work.notify_all();
-        for (std::thread & t : workers) {
-            if (t.joinable()) {
-                t.join();
-            }
-        }
-        workers.clear();
-        jobs.clear();
-    }
-
-    // n_workers is lane_count-1: the calling thread always runs one lane itself.
-    void ensure(size_t n_workers) {
-        if (workers.size() == n_workers) {
-            return;
-        }
-        shutdown();
-        if (n_workers == 0) {
-            return;
-        }
-        jobs.assign(n_workers, job{});
-        stop.store(false, std::memory_order_relaxed);
-        generation.store(0, std::memory_order_relaxed);
-        remaining.store(0, std::memory_order_relaxed);
-        workers.reserve(n_workers);
-        for (size_t w = 0; w < n_workers; w++) {
-            workers.emplace_back([this, w]() {
-                uint64_t seen = 0;
-                while (true) {
-                    // Short spin first: if the main thread is already publishing, this
-                    // catches it without paying a futex round trip.
-                    uint64_t gen = generation.load(std::memory_order_acquire);
-                    for (int s = 0; gen == seen && s < spin_iters; s++) {
-                        gen = generation.load(std::memory_order_acquire);
-                    }
-                    if (gen == seen) {
-                        std::unique_lock<std::mutex> lk(mtx);
-                        cv_work.wait(lk, [&] {
-                            return generation.load(std::memory_order_acquire) != seen;
-                        });
-                        gen = generation.load(std::memory_order_acquire);
-                    }
-                    seen = gen;
-                    if (stop.load(std::memory_order_acquire)) {
-                        return;
-                    }
-                    job & jb = jobs[w];
-                    if (jb.cgraph != nullptr) {
-                        jb.status = ggml_backend_graph_compute_async(jb.backend, jb.cgraph);
-                    }
-                    if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                        std::lock_guard<std::mutex> lk(mtx);
-                        cv_done.notify_one();
-                    }
-                }
-            });
-        }
-    }
-
-    // Publish one job per worker and release them. Every worker decrements `remaining`
-    // exactly once per round, including workers left with a null cgraph, so the join below
-    // is balanced regardless of how many lanes were actually filled.
-    void dispatch_async() {
-        {
-            std::lock_guard<std::mutex> lk(mtx);
-            remaining.store((uint32_t) workers.size(), std::memory_order_release);
-            generation.fetch_add(1, std::memory_order_release);
-        }
-        cv_work.notify_all();
-    }
-
-    ggml_status join() {
-        uint32_t left = remaining.load(std::memory_order_acquire);
-        for (int s = 0; left != 0 && s < spin_iters; s++) {
-            left = remaining.load(std::memory_order_acquire);
-        }
-        if (left != 0) {
-            std::unique_lock<std::mutex> lk(mtx);
-            cv_done.wait(lk, [&] {
-                return remaining.load(std::memory_order_acquire) == 0;
-            });
-        }
-        ggml_status ret = GGML_STATUS_SUCCESS;
-        for (job & jb : jobs) {
-            if (jb.cgraph != nullptr && jb.status != GGML_STATUS_SUCCESS) {
-                ret = jb.status;
-            }
-            jb.cgraph = nullptr;
-            jb.status = GGML_STATUS_SUCCESS;
-        }
-        return ret;
-    }
-};
+#include "fork/meta-dispatcher.inc"
 
 struct ggml_backend_meta_context {
     struct cgraph_config {
@@ -4363,45 +4053,7 @@ per_subgraph_dispatch:
     return GGML_STATUS_SUCCESS;
 }
 
-static void ggml_backend_meta_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
-    GGML_ASSERT(ggml_backend_is_meta(backend));
-    auto * ev_ctx = (ggml_backend_meta_event_context *) event->context;
-    const size_t n = ggml_backend_meta_n_backends(backend);
-    GGML_ASSERT(ev_ctx->simple_events.size() == n);
-    for (size_t j = 0; j < n; j++) {
-        ggml_backend_event_record(ev_ctx->simple_events[j], ggml_backend_meta_simple_backend(backend, j));
-    }
-}
-
-static void ggml_backend_meta_event_wait(ggml_backend_t backend, ggml_backend_event_t event) {
-    GGML_ASSERT(ggml_backend_is_meta(backend));
-    auto * ev_ctx = (ggml_backend_meta_event_context *) event->context;
-    const size_t n = ggml_backend_meta_n_backends(backend);
-    GGML_ASSERT(ev_ctx->simple_events.size() == n);
-    for (size_t j = 0; j < n; j++) {
-        ggml_backend_event_wait(ggml_backend_meta_simple_backend(backend, j), ev_ctx->simple_events[j]);
-    }
-}
-
-// All lanes run the same nodes, so the first lane plans the fusions for all of them on the meta graph.
-static void ggml_backend_meta_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
-    static const bool enabled = [] {
-        const char * env = getenv("GGML_META_GRAPH_OPTIMIZE");
-        return env == nullptr || atoi(env) != 0;
-    }();
-    ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, 0);
-    if (!enabled || simple_backend->iface.graph_optimize == nullptr) {
-        return;
-    }
-    // the other backends do not know fusion_only
-    const char * reg_name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backend)));
-    if (strcmp(reg_name, "CUDA") != 0 && strcmp(reg_name, "ROCm") != 0) {
-        return;
-    }
-    ggml_backend_graph_optimize_params simple_params = *params;
-    simple_params.fusion_only = true;
-    simple_backend->iface.graph_optimize(simple_backend, cgraph, &simple_params);
-}
+#include "fork/meta-graph-optimize.inc"
 
 static const ggml_backend_i ggml_backend_meta_i = {
     /* .get_name                = */ ggml_backend_meta_get_name,

@@ -1624,7 +1624,7 @@ static void mul_mat_vec_q_switch_type(
     }
 }
 
-#include "flashnext-moe.cuh"
+#include "gfx906/moe/flashnext-moe.cuh"
 
 void ggml_cuda_mul_mat_vec_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,

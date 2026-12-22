@@ -57,10 +57,13 @@ endif()
 
 message(STATUS "HIP and hipBLAS found")
 
-file(GLOB   GGML_HEADERS_ROCM "../ggml-cuda/*.cuh" "../ggml-cuda/q8_repack/*.cuh")
+file(GLOB   GGML_HEADERS_ROCM "../ggml-cuda/*.cuh" "../ggml-cuda/gfx906/*/*.cuh")
 list(APPEND GGML_HEADERS_ROCM "../../include/ggml-cuda.h")
 
-file(GLOB   GGML_SOURCES_ROCM "../ggml-cuda/*.cu" "../ggml-cuda/q8_repack/*.cu")
+file(GLOB   GGML_SOURCES_ROCM "../ggml-cuda/*.cu" "../ggml-cuda/gfx906/*/*.cu")
+if (NOT GGML_GFX906_INKLING)
+    list(FILTER GGML_SOURCES_ROCM EXCLUDE REGEX "/gfx906/inkling/")
+endif()
 file(GLOB   SRCS "../ggml-cuda/template-instances/fattn-tile*.cu")
 list(APPEND GGML_SOURCES_ROCM ${SRCS})
 file(GLOB   SRCS "../ggml-cuda/template-instances/fattn-mma*.cu")
