@@ -10,7 +10,7 @@
 #include <vector>
 
 static std::vector<float> evaluate(ggml_backend_t backend, ggml_backend_buffer_type_t weight_type,
-        ggml_type type, int k, int rows, int tokens, int channels, bool shared_routes) {
+        ggml_type type, int k, int rows, int tokens, int channels, bool shared_routes, bool skip) {
     constexpr int experts = 16, used = 10;
     ggml_init_params params = {16*ggml_tensor_overhead() + ggml_graph_overhead_custom(64, false), nullptr, true};
     ggml_context_ptr weights(ggml_init(params));
@@ -40,6 +40,9 @@ static std::vector<float> evaluate(ggml_backend_t backend, ggml_backend_buffer_t
     for (int t = 0; t < tokens; ++t) {
         for (int slot = 0; slot < used; ++slot) {
             routing[t*used + slot] = shared_routes ? slot : (slot + t*3) % experts;
+            if (skip && ((slot + t) % 3 == 0 || (t == 1 && tokens > 2))) {
+                routing[t*used + slot] = -1;
+            }
         }
     }
     ggml_backend_tensor_set(ids, routing.data(), 0, ggml_nbytes(ids));
@@ -69,26 +72,43 @@ int main() {
     const struct { ggml_type type; int k; } cases[] = {
         { GGML_TYPE_IQ4_NL, 640 }, { GGML_TYPE_Q5_0, 640 }, { GGML_TYPE_IQ4_XS, 2048 },
     };
+    // Skipped slots (id -1) must give exactly zero rows. They run for all configurations at rows = 17,
+    // for rows = 640 only at 1 and 3 tokens, and at 600 tokens (counting sort).
     for (const auto & c : cases) {
-        for (int rows : {17, 640}) {
-            for (int tokens : {1, 2, 3, 8, 32, 256}) {
-                for (int channels : {1, 10}) {
-                    for (bool shared_routes : {false, true}) {
-                        if (tokens == 1 && channels != 1) {
-                            continue;
+        for (bool skip : {false, true}) {
+            for (int rows : {17, 640}) {
+                for (int tokens : {1, 2, 3, 8, 32, 256, 600}) {
+                    if (tokens == 600 && (!skip || rows != 17)) {
+                        continue;
+                    }
+                    if (skip && rows == 640 && tokens != 1 && tokens != 3) {
+                        continue;
+                    }
+                    for (int channels : {1, 10}) {
+                        for (bool shared_routes : {false, true}) {
+                            if (tokens == 1 && channels != 1) {
+                                continue;
+                            }
+                            if (tokens == 600 && channels != 1) {
+                                continue;
+                            }
+                            const auto ref = evaluate(cpu.get(), ggml_backend_dev_buffer_type(cpu_dev), c.type, c.k, rows, tokens, channels, shared_routes, skip);
+                            const auto got = evaluate(gpu.get(), extra(dev)[0], c.type, c.k, rows, tokens, channels, shared_routes, skip);
+                            double error = 0.0, norm = 0.0;
+                            bool skipped_nonzero = false;
+                            for (size_t i = 0; i < ref.size(); ++i) {
+                                const double delta = double(ref[i]) - got[i];
+                                error += delta*delta;
+                                norm += double(ref[i])*ref[i];
+                                if (ref[i] == 0.0f && got[i] != 0.0f) {
+                                    skipped_nonzero = true;
+                                }
+                            }
+                            const double nmse = error / norm;
+                            printf("repacked %s k=%d rows=%d tokens=%d channels=%d shared_routes=%d%s nmse=%.6g\n",
+                                ggml_type_name(c.type), c.k, rows, tokens, channels, int(shared_routes), skip ? " skip=1" : "", nmse);
+                            if (!std::isfinite(nmse) || nmse > 5e-4 || skipped_nonzero) { return 1; }
                         }
-                        const auto ref = evaluate(cpu.get(), ggml_backend_dev_buffer_type(cpu_dev), c.type, c.k, rows, tokens, channels, shared_routes);
-                        const auto got = evaluate(gpu.get(), extra(dev)[0], c.type, c.k, rows, tokens, channels, shared_routes);
-                        double error = 0.0, norm = 0.0;
-                        for (size_t i = 0; i < ref.size(); ++i) {
-                            const double delta = double(ref[i]) - got[i];
-                            error += delta*delta;
-                            norm += double(ref[i])*ref[i];
-                        }
-                        const double nmse = error / norm;
-                        printf("repacked %s k=%d rows=%d tokens=%d channels=%d shared_routes=%d nmse=%.6g\n",
-                            ggml_type_name(c.type), c.k, rows, tokens, channels, int(shared_routes), nmse);
-                        if (!std::isfinite(nmse) || nmse > 5e-4) { return 1; }
                     }
                 }
             }

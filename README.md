@@ -15,7 +15,7 @@ A few notes:
 
 I've pulled a lot of optimization ideas from many gfx906 focused repos (I've tried to have agents attribute the sources below). The few original ideas here (if any) are around setting the focus and encouraging agents to rebalance compute onto the faster card and leverage the slower card for its equally fast memory
 
-## Current state & performance (2026-12-06)
+## Current state & performance (2026-12-21)
 _AI-drafted_
 
 ### 64 GiB VRAM 2x gfx906 (MI60 + MI50) @ All experts retained, no KV cache quantization, lossless spec decoding
@@ -24,7 +24,7 @@ _AI-drafted_
   <thead>
     <tr>
       <th rowspan="2" align="left">Model</th>
-      <th colspan="3" align="center">Measured vs. llama.cpp (<a href="https://github.com/ggml-org/llama.cpp/commit/16daf82ee2">16daf82ee2</a>)</th>
+      <th colspan="3" align="center">Measured vs. llama.cpp (<a href="https://github.com/ggml-org/llama.cpp/commit/927f2a29a">927f2a29a</a>)</th>
     </tr>
     <tr>
       <th align="right">PP2048</th>
@@ -35,32 +35,38 @@ _AI-drafted_
   <tbody>
     <tr>
       <td><strong>Qwen4-35B-A3B</strong> @ Q8_0</td>
-      <td align="right"><strong>1,349 t/s</strong> (+25%)</td>
-      <td align="right"><strong>84.7 t/s</strong> (+21%)</td>
-      <td align="right"><strong>92.5 t/s</strong> (+32%)<sup>1</sup></td>
+      <td align="right"><strong>1,739 t/s</strong> (+60%)<sup>1</sup></td>
+      <td align="right"><strong>83.2 t/s</strong> (+26%)<sup>1</sup></td>
+      <td align="right"><strong>92.5 t/s</strong><sup>2</sup></td>
     </tr>
     <tr>
       <td><strong>Qwen3.8-27B</strong> @ Q8_0</td>
-      <td align="right"><strong>704 t/s</strong> (+57%)</td>
-      <td align="right"><strong>39.3 t/s</strong> (+20%)</td>
-      <td align="right"><strong>63.4 t/s</strong> (+93%)<sup>1</sup></td>
+      <td align="right"><strong>684 t/s</strong> (+55%)</td>
+      <td align="right"><strong>39.4 t/s</strong> (+17%)</td>
+      <td align="right"><strong>63.4 t/s</strong><sup>2</sup></td>
     </tr>
     <tr>
       <td><strong>Qwen3.8 Flash Next</strong> @ UD-IQ3_XXS</td>
-      <td align="right"><strong>673 t/s</strong> (&gt;2x)</td>
-      <td align="right"><strong>56.8 t/s</strong> (+45%)</td>
-      <td align="right"><strong>55.2 t/s</strong> (+41%)<sup>2</sup></td>
+      <td align="right"><strong>892 t/s</strong> (+58%)<sup>1</sup></td>
+      <td align="right"><strong>56.5 t/s</strong> (+60%)<sup>1</sup></td>
+      <td align="right"><strong>55.2 t/s</strong><sup>2</sup></td>
     </tr>
     <tr>
-      <td><strong>Inkling 2 Mini</strong> @ NVFP4+Q8_0 <em>(1x MI60)</em></td>
-      <td align="right"><strong>836 t/s</strong> (+70%)</td>
-      <td align="right"><strong>47.0 t/s</strong> (+54%)</td>
-      <td align="right"><strong>57.8 t/s</strong> (+90%)<sup>3</sup></td>
+      <td><strong>Muse Glimmer 1.5 30B</strong> @ Q8_0</td>
+      <td align="right"><strong>739 t/s</strong> (+63%)</td>
+      <td align="right"><strong>39.7 t/s</strong> (+15%)</td>
+      <td align="right">-</td>
+    </tr>
+    <tr>
+      <td><strong>Mistral 5 Nano 95B-A7B</strong> @ Q2_K <em>(layer split)</em></td>
+      <td align="right">336 t/s (+1%)<sup>3</sup></td>
+      <td align="right">62.4 t/s (+1%)<sup>3</sup></td>
+      <td align="right">-</td>
     </tr>
   </tbody>
 </table>
 
-<sub><sup>1</sup> DFlash2 (Qwen4 up to 115 t/s on code). <sup>2</sup> DFlash2 measured at 60K context. <sup>3</sup> Repacked DSpark2. Settings: <code>d=0</code> unless noted, TheRock ROCm <code>10.3.0a20261110</code>, F16 KV, <code>-fa on</code>, <code>-sm tensor</code> (except 1x MI60 Inkling), <code>HIP_FORCE_DEV_KERNARG=1</code>, greedy; verified with <code>test-backend-ops</code> and logit-level KL-divergence.</sub>
+<sub><sup>1</sup> Upstream <code>-sm tensor</code> hung on this model (600 s timeout, twice), so the upstream number is <code>-sm layer</code>. <sup>2</sup> DFlash2, measured 2026-12-06 (Flash Next at 60K context), not remeasured on this base. <sup>3</sup> <code>-sm tensor</code> is not implemented for this architecture in either tree; both sides run <code>-sm layer</code>. Settings: <code>llama-bench -p 2048 -n 128 -d 0 -b 2048 -ub 2048</code>, both trees built with the same TheRock ROCm nightly <code>10.4.0a20261221</code>, F16 KV, <code>-fa on</code>, <code>-sm tensor -ts 1/1</code> unless noted, <code>HIP_FORCE_DEV_KERNARG=1</code>; verified with <code>test-backend-ops</code> and greedy output comparison.</sub>
 
 **Docs:** [Docker](docker/README.md) | [gfx906 Guide & Full Benchmarks](gfx906/README.md#benchmarks--presets) | [Server Presets](gfx906/server/models.ini) | [27B Journey](gfx906/27B-JOURNEY.md) | [Upstream README](README.llama.cpp.md)
 
@@ -141,7 +147,7 @@ python3 -I gfx906/scripts/bench_serve.py --url http://127.0.0.1:8080 --model qwe
 python3 -I gfx906/scripts/bench_serve.py --url http://127.0.0.1:8080 --model qwen27b --users 1 --ctx-tokens 100000
 ```
 
-## Key additions over upstream `16daf82ee2`
+## Key additions over upstream `927f2a29a`
 _AI-drafted_
 
 - **gfx906 repacked weight path (`ggml/src/ggml-cuda/q8_repack/`)**: 10 weight formats (`Q8_0`, `MXFP4`, `IQ4_NL`, `IQ4_XS`, `NVFP4`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, `Q6_K`) tuned for GCN `v_dot4` without MFMA, narrow multi-column decode/verify mat-vec (including 9-16 token split passes), and fused gate+up+SwiGLU.

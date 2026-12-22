@@ -1,6 +1,6 @@
 # gfx906/ - llama-of-vega.cpp Guide
 
-`llama-of-vega.cpp` (`main` branch, upstream base `16daf82ee2`) tuned for two 32 GiB AMD gfx906 GPUs (**ROCm0 = MI60**, **ROCm1 = MI50**). Primary targets: Qwen4-35B-A3B, Qwen3.8-27B Q8_0, Qwen3.8 Flash Next, Inkling 2 Mini, and Gemma 4 at long context and 1-4 parallel slots.
+`llama-of-vega.cpp` (`main` branch, upstream base `927f2a29a`) tuned for two 32 GiB AMD gfx906 GPUs (**ROCm0 = MI60**, **ROCm1 = MI50**). Primary targets: Qwen4-35B-A3B, Qwen3.8-27B Q8_0, Qwen3.8 Flash Next, Muse Glimmer 1.5, Mistral 5 Nano, and Gemma 4 at long context and 1-4 parallel slots.
 
 ## Build
 
@@ -46,6 +46,8 @@ Detailed server-preset measurements on **2x gfx906 (MI60 + MI50)**, F16 KV cache
 | `flashnext` | Flash Next UD-IQ3_XXS, DFlash2-3, 90K / 1 slot | **53.6** | **55.2** @ 60K | 1 slot |
 | `flashnext-long` | Flash Next UD-IQ3_XXS, plain, 131K / 4 slots | ~48 | ~29 @ 120K | 4 users ~41 total |
 | `inkling` | Inkling 2 Mini NVFP4+Q8_0, DSpark2, 262K / 4 slots (ROCm0) | **57.8** (47.4 @ T=1.0) | **46.6** @ 68K | 4 slots on 1 GPU |
+| `muse` | Muse Glimmer 1.5 30B Q8_0, plain, 262K / 4 slots | 39.7 (TG128, llama-bench) | - | not measured |
+| `mistral-nano` | Mistral 5 Nano 95B-A7B Q2_K, plain, 131K / 1 slot, `-sm layer` | 62.4 (TG128, llama-bench) | - | 1 slot |
 | `gemma4` / `gemma4-mtp` | Gemma 4 31B-it Q8_0, plain or MTP2 | ~33 (plain) | - | up to 3 slots in 235K pool |
 
 Additional presets in [server/models.ini](server/models.ini): `qwen27b-xhigh`, `qwen27b-no-reasoning`, `gpt-oss-120b`.
@@ -56,7 +58,7 @@ Additional presets in [server/models.ini](server/models.ini): `qwen27b-xhigh`, `
 | --- | --- |
 | [27B-JOURNEY.md](27B-JOURNEY.md) | Technical explainer: how Qwen3.8-27B Q8_0 got from upstream to current speed on gfx906 |
 | [server/serve.sh](server/serve.sh) | Router `llama-server` launcher (uses `build-current`, `models.ini`, and `HIP_FORCE_DEV_KERNARG=1`) |
-| [server/models.ini](server/models.ini) | Validated router presets (`qwen27b`, `qwen435B`, `qwen27b-dflash`, `flashnext`, `flashnext-long`, `gemma4`, `inkling`, and more) |
+| [server/models.ini](server/models.ini) | Validated router presets (`qwen27b`, `qwen435B`, `qwen27b-dflash`, `flashnext`, `flashnext-long`, `gemma4`, `inkling`, `muse`, `mistral-nano`, and more) |
 | [scripts/bench_serve.py](scripts/bench_serve.py) | N concurrent requests at a chosen context against a running `llama-server`: per-user and total generation t/s, draft acceptance |
 | [scripts/bench_multiuser.sh](scripts/bench_multiuser.sh) | Cool-start `<60 C` 4x16K unified-KV + 4-way TG comparison for 27B and Flash Next |
 | [scripts/spec_accept.sh](scripts/spec_accept.sh) / [scripts/spec_accept.py](scripts/spec_accept.py) | 5-prompt `llama-server` speculative A/B reporting acceptance and ms/verify step |

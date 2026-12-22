@@ -1309,6 +1309,14 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU && !ggml_backend_buft_is_host(it->second)) {
                     return ggml_backend_dev_buffer_type(dev);
                 }
+                // same for other device extra buffers (e.g. GPU repack): supports_op accepts them only as src0
+                ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+                auto get_extra_bufts = reg ? (ggml_backend_dev_get_extra_bufts_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_extra_bufts") : nullptr;
+                for (ggml_backend_buffer_type_t * eb = get_extra_bufts ? get_extra_bufts(dev) : nullptr; eb && *eb; ++eb) {
+                    if (*eb == it->second) {
+                        return ggml_backend_dev_buffer_type(dev);
+                    }
+                }
                 return it->second;
             }
         }

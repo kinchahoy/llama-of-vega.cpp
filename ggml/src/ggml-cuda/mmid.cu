@@ -475,12 +475,16 @@ static __global__ void mm_ids_expert_prefix(
 }
 
 // Stable scatter: block w writes its first assignment to expert e at expert_bounds[e] + hist[e][w].
-template <int n_expert_used_template>
+// With dst != nullptr the dst rows of the skipped slots (id -1) are zeroed here.
+template <int n_expert_used_template, ggml_type type_dst>
 static __global__ void mm_ids_scatter(
         const int32_t * __restrict__ ids, int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst,
         const int32_t * __restrict__ expert_bounds, const int32_t * __restrict__ hist,
         const int n_experts, const int n_tokens, const int n_expert_used_var, const int nchannels_y,
-        const int si1, const int sis1, const bool write_inverse, const int tpb, const int W, const int bias) {
+        const int si1, const int sis1, const bool write_inverse, const int tpb, const int W, const int bias,
+        ggml_cuda_float_type_t<type_dst> * __restrict__ dst, const int nrows,
+        const int64_t stride_channel_dst, const int64_t stride_col_dst) {
+    typedef ggml_cuda_float_type_t<type_dst> dst_t;
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     const int n_expert_used = n_expert_used_template == 0 ? n_expert_used_var : n_expert_used_template;
 
@@ -502,6 +506,7 @@ static __global__ void mm_ids_scatter(
         const int p = p0 + lane;
 
         int expert_used = -1;
+        bool skipped = false;
         int it  = 0;
         int iex = 0;
         if (p < npairs) {
@@ -510,6 +515,23 @@ static __global__ void mm_ids_scatter(
             it  = it0 + itl;
             const int e = ids[(size_t) it*si1 + iex];
             expert_used = mm_ids_bucket(e, n_experts, bias);
+            skipped = e < 0;
+        }
+
+        if (dst) {
+            const ggml_cuda_thread_mask_t skip_mask = ggml_cuda_ballot(skipped);
+            if (skip_mask) {
+                for (int j = 0; j < warp_size; ++j) {
+                    const int it_j  = ggml_cuda_shfl(it,  j, warp_size);
+                    const int iex_j = ggml_cuda_shfl(iex, j, warp_size);
+                    if ((skip_mask >> j) & 1) {
+                        dst_t * dst_row = dst + it_j*stride_col_dst + iex_j*stride_channel_dst;
+                        for (int i = lane; i < nrows; i += warp_size) {
+                            dst_row[i] = ggml_cuda_cast<dst_t>(0.0f);
+                        }
+                    }
+                }
+            }
         }
 
         // rank by lane among lanes with the same expert: keeps the token-major, slot-minor order of mm_ids_helper
@@ -546,11 +568,12 @@ static __global__ void mm_ids_scatter(
     }
 }
 
-template <int n_expert_used_template>
+template <int n_expert_used_template, ggml_type type_dst>
 static void launch_mm_ids_counting_sort(
         ggml_cuda_pool & pool,
         const int32_t * __restrict__ ids, int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, int32_t * __restrict__ expert_bounds,
-        const int n_experts_real, const int n_tokens, const int n_expert_used_var, const int nchannels_y, const int si1, const int sis1, const bool write_inverse, const int bias, cudaStream_t stream) {
+        const int n_experts_real, const int n_tokens, const int n_expert_used_var, const int nchannels_y, const int si1, const int sis1, const bool write_inverse, const int bias,
+        ggml_cuda_float_type_t<type_dst> * dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream) {
     const int n_experts = n_experts_real + bias;
     const int id        = ggml_cuda_get_device();
     const int warp_size = ggml_cuda_info().devices[id].warp_size;
@@ -580,9 +603,9 @@ static void launch_mm_ids_counting_sort(
     mm_ids_expert_prefix<<<1, MM_IDS_SCAN_BLOCK, 0, stream>>>(row_total.ptr, expert_bounds, n_experts, int64_t(n_tokens)*n_expert_used_var);
     CUDA_CHECK(cudaGetLastError());
 
-    mm_ids_scatter<n_expert_used_template><<<W, warp_size, nbytes_shared, stream>>>
+    mm_ids_scatter<n_expert_used_template, type_dst><<<W, warp_size, nbytes_shared, stream>>>
         (ids, ids_src1, ids_dst, expert_bounds, hist.ptr, n_experts, n_tokens, n_expert_used_var,
-         nchannels_y, si1, sis1, write_inverse, tpb, W, bias);
+         nchannels_y, si1, sis1, write_inverse, tpb, W, bias, dst, nrows, stride_channel_dst, stride_col_dst);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -725,23 +748,26 @@ static __global__ void mm_ids_tile_spec(
     }
 
 // bias 1 sorts the ids -1 in front of the experts, expert_bounds then holds n_experts + 2 entries
+template <ggml_type type_dst>
 static void launch_mm_ids_sort(
         ggml_cuda_pool & pool,
         const int32_t * ids, int32_t * ids_src1, int32_t * ids_dst, int32_t * expert_bounds,
         const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y, const int si1, const int sis1, const bool write_inverse,
-        const int bias, cudaStream_t stream) {
+        const int bias, ggml_cuda_float_type_t<type_dst> * dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream) {
     GGML_ASSERT(n_tokens > 0 && mm_ids_counting_sort_possible(n_experts));
 
-    MM_IDS_SWITCH(launch_mm_ids_counting_sort<neu>(pool, ids, ids_src1, ids_dst, expert_bounds,
-        n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse, bias, stream));
+    MM_IDS_SWITCH(launch_mm_ids_counting_sort<neu, type_dst>(pool, ids, ids_src1, ids_dst, expert_bounds,
+        n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse, bias,
+        dst, nrows, stride_channel_dst, stride_col_dst, stream));
 }
 
 void ggml_cuda_launch_mm_ids_sort(
         ggml_cuda_pool & pool,
         const int32_t * ids, int32_t * ids_src1, int32_t * ids_dst, int32_t * expert_bounds,
         const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y, const int si1, const int sis1, const bool write_inverse, cudaStream_t stream) {
-    launch_mm_ids_sort(pool, ids, ids_src1, ids_dst, expert_bounds,
-        n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse, /*bias =*/ 0, stream);
+    launch_mm_ids_sort<GGML_TYPE_F32>(pool, ids, ids_src1, ids_dst, expert_bounds,
+        n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse, /*bias =*/ 0,
+        nullptr, 0, 0, 0, stream);
 }
 
 template <ggml_type type_dst>
@@ -755,37 +781,6 @@ static void launch_mm_ids_helper_switch(
     MM_IDS_SWITCH(launch_mm_ids_helper<neu, type_dst>(ids, ids_src1, ids_dst, tile_spec, expert_bounds,
         n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
         dst, nrows, stride_channel_dst, stride_col_dst, stream));
-}
-
-// zeroes the dst rows of the skipped slots (id -1), the counting sort has no blocks for them
-template <ggml_type type_dst>
-static __global__ void mm_ids_zero_skipped(
-        const int32_t * __restrict__ ids, ggml_cuda_float_type_t<type_dst> * __restrict__ dst,
-        const int n_tokens, const int n_expert_used, const int si1, const int nrows,
-        const int64_t stride_channel_dst, const int64_t stride_col_dst) {
-    typedef ggml_cuda_float_type_t<type_dst> dst_t;
-
-    for (int it = blockIdx.x; it < n_tokens; it += gridDim.x) {
-        for (int iex = 0; iex < n_expert_used; ++iex) {
-            if (ids[it*si1 + iex] >= 0) {
-                continue;
-            }
-            dst_t * dst_row = dst + it*stride_col_dst + iex*stride_channel_dst;
-            for (int i = threadIdx.x; i < nrows; i += blockDim.x) {
-                dst_row[i] = ggml_cuda_cast<dst_t>(0.0f);
-            }
-        }
-    }
-}
-
-template <ggml_type type_dst>
-static void launch_mm_ids_zero_skipped(
-        const int32_t * ids, void * dst, const int n_tokens, const int n_expert_used, const int si1, const int nrows,
-        const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream) {
-    const int nblocks = std::min(n_tokens, ggml_cuda_info().devices[ggml_cuda_get_device()].nsm);
-    mm_ids_zero_skipped<type_dst><<<nblocks, 256, 0, stream>>>
-        (ids, (ggml_cuda_float_type_t<type_dst> *) dst, n_tokens, n_expert_used, si1, nrows, stride_channel_dst, stride_col_dst);
-    CUDA_CHECK(cudaGetLastError());
 }
 
 void ggml_cuda_launch_mm_ids_helper(
@@ -802,22 +797,20 @@ void ggml_cuda_launch_mm_ids_helper(
     if (!tiles_by_col && mm_ids_use_counting_sort(n_experts, n_tokens, n_expert_used)) {
         ggml_cuda_pool_alloc<int32_t> expert_bounds(pool, n_experts + 2);
 
-        launch_mm_ids_sort(pool, ids, ids_src1, ids_dst, expert_bounds.ptr,
-            n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse, /*bias =*/ 1, stream);
+        if (type_dst == GGML_TYPE_F32) {
+            launch_mm_ids_sort<GGML_TYPE_F32>(pool, ids, ids_src1, ids_dst, expert_bounds.ptr,
+                n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse, /*bias =*/ 1,
+                (float *) dst, nrows, stride_channel_dst, stride_col_dst, stream);
+        } else {
+            launch_mm_ids_sort<GGML_TYPE_BF16>(pool, ids, ids_src1, ids_dst, expert_bounds.ptr,
+                n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse, /*bias =*/ 1,
+                (nv_bfloat16 *) dst, nrows, stride_channel_dst, stride_col_dst, stream);
+        }
 
         const int block_size = 256;
         mm_ids_tile_spec<<<(n_experts + block_size - 1)/block_size, block_size, 0, stream>>>
             (expert_bounds.ptr + 1, tile_spec, n_experts, n_tokens*n_expert_used, init_fastdiv_values(tile_width));
         CUDA_CHECK(cudaGetLastError());
-
-        if (!dst) {
-            return;
-        }
-        if (type_dst == GGML_TYPE_F32) {
-            launch_mm_ids_zero_skipped<GGML_TYPE_F32>(ids, dst, n_tokens, n_expert_used, si1, nrows, stride_channel_dst, stride_col_dst, stream);
-        } else {
-            launch_mm_ids_zero_skipped<GGML_TYPE_BF16>(ids, dst, n_tokens, n_expert_used, si1, nrows, stride_channel_dst, stride_col_dst, stream);
-        }
         return;
     }
 
@@ -842,9 +835,9 @@ void ggml_cuda_launch_mm_ids_helper(
         const int si1, const int sis1, const bool write_inverse,
         float * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream) {
     if (mm_ids_use_counting_sort(n_experts, n_tokens, n_expert_used)) {
-        ggml_cuda_launch_mm_ids_sort(pool, ids, ids_src1, ids_dst, expert_bounds,
-            n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse, stream);
-        launch_mm_ids_zero_skipped<GGML_TYPE_F32>(ids, dst, n_tokens, n_expert_used, si1, nrows, stride_channel_dst, stride_col_dst, stream);
+        launch_mm_ids_sort<GGML_TYPE_F32>(pool, ids, ids_src1, ids_dst, expert_bounds,
+            n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse, /*bias =*/ 0,
+            dst, nrows, stride_channel_dst, stride_col_dst, stream);
         return;
     }
 

@@ -150,9 +150,12 @@ static __global__ void mul_mat_vec_q8_0_repacked(
     [[maybe_unused]] const bool use_gate = wbase_gate != nullptr;
 
     [[maybe_unused]] uint32_t expert = 0;
+    [[maybe_unused]] bool skip_expert = false;
     if constexpr (HAS_IDS) {
         const uint32_t a = blockIdx.y;
-        const uint32_t e = (uint32_t) ids_src1[a];
+        const int32_t id = ids_src1[a];
+        skip_expert = id < 0;
+        const uint32_t e = (uint32_t) max(id, 0);
         expert = e;
         wbase += e * expert_stride;
         if constexpr (HAS_FUSION) {
@@ -409,9 +412,10 @@ static __global__ void mul_mat_vec_q8_0_repacked(
                     for (int w = 0; w < WPR; w++) {
                         gate_sum += s_part_gate[row_local][w];
                     }
-                    y[row] = rp_mmv_fusion_epilogue(sum, gate_sum, x_bias, gate_bias, bias_row, glu_op, use_gate);
+                    const float r = rp_mmv_fusion_epilogue(sum, gate_sum, x_bias, gate_bias, bias_row, glu_op, use_gate);
+                    y[row] = skip_expert ? 0.0f : r;
                 } else {
-                    y[row] = sum;
+                    y[row] = skip_expert ? 0.0f : sum;
                 }
             }
         }
@@ -420,11 +424,12 @@ static __global__ void mul_mat_vec_q8_0_repacked(
         if constexpr (HAS_FUSION) {
             const float g = rp_warp_reduce_sum<LANES>(acc_gate);
             if (lane == 0 && row < (int) ne1) {
-                y[row] = rp_mmv_fusion_epilogue(a, g, x_bias, gate_bias, bias_row, glu_op, use_gate);
+                const float r = rp_mmv_fusion_epilogue(a, g, x_bias, gate_bias, bias_row, glu_op, use_gate);
+                y[row] = skip_expert ? 0.0f : r;
             }
         } else {
             if (lane == 0 && row < (int) ne1) {
-                y[row] = a;
+                y[row] = skip_expert ? 0.0f : a;
             }
         }
     }
@@ -463,9 +468,12 @@ static __global__ void __launch_bounds__(NWAVES * 64) mul_mat_vec_rp(
     [[maybe_unused]] const bool use_gate = HAS_FUSION && wbase_gate != nullptr;
 
     [[maybe_unused]] uint32_t expert = 0;
+    [[maybe_unused]] bool skip_expert = false;
     if constexpr (HAS_IDS) {
         const uint32_t a = blockIdx.y;
-        const uint32_t e = (uint32_t) ids_src1[a];
+        const int32_t id = ids_src1[a];
+        skip_expert = id < 0;
+        const uint32_t e = (uint32_t) max(id, 0);
         expert = e;
         wbase += e * expert_stride;
         if constexpr (HAS_FUSION) {
@@ -551,7 +559,7 @@ static __global__ void __launch_bounds__(NWAVES * 64) mul_mat_vec_rp(
             out = rp_mmv_fusion_epilogue(a, g, x_bias, gate_bias,
                 bias_row, glu_op, use_gate);
         }
-        y[row] = out;
+        y[row] = skip_expert ? 0.0f : out;
     }
 #else
     GGML_UNUSED_VARS(wbase, xq, y, ne0, ne1, ids_src1, nchannels_y, expert_stride,

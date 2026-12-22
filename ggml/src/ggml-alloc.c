@@ -1349,6 +1349,33 @@ static void ggml_gallocr_layout_store(ggml_gallocr_t galloc, uint64_t key, uint6
     dst->last_used = ++galloc->layout_uses;
 }
 
+static bool ggml_gallocr_tensor_alloc_in_bounds(ggml_gallocr_t galloc, const struct tensor_alloc * ta) {
+    if (ta->buffer_id < 0 || ta->size_max == 0 || ta->addr.chunk < 0) {
+        return true;
+    }
+    const struct vbuffer * buf = galloc->buffers[ta->buffer_id];
+    if (buf == NULL || ta->addr.chunk >= GGML_VBUFFER_MAX_CHUNKS || buf->chunks[ta->addr.chunk] == NULL) {
+        return false;
+    }
+    const size_t chunk_size = ggml_backend_buffer_get_size(buf->chunks[ta->addr.chunk]);
+    return ta->addr.offset <= chunk_size && ta->size_max <= chunk_size - ta->addr.offset;
+}
+
+// a cached layout is only valid while the buffers still hold all of its tensors
+static bool ggml_gallocr_layout_in_bounds(ggml_gallocr_t galloc, const struct gallocr_layout * lay) {
+    for (int i = 0; i < lay->n_nodes; i++) {
+        if (!ggml_gallocr_tensor_alloc_in_bounds(galloc, &lay->node_allocs[i].dst)) {
+            return false;
+        }
+    }
+    for (int i = 0; i < lay->n_leafs; i++) {
+        if (!ggml_gallocr_tensor_alloc_in_bounds(galloc, &lay->leaf_allocs[i].leaf)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // try to satisfy the graph from a cached layout - on hit the cached layout
 // becomes the active allocation and no reserve (hence no scheduler drain)
 // is needed
@@ -1374,6 +1401,9 @@ static bool ggml_gallocr_layout_restore(ggml_gallocr_t galloc, struct ggml_cgrap
             continue;
         }
         if (!ggml_gallocr_graph_fits(galloc, graph, lay->node_allocs, lay->n_nodes, lay->n_leafs)) {
+            return false;
+        }
+        if (!ggml_gallocr_layout_in_bounds(galloc, lay)) {
             return false;
         }
 

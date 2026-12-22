@@ -480,6 +480,7 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
         switch (type) { // tuned on MI50 (gfx906)
             case GGML_TYPE_Q4_0:
             case GGML_TYPE_Q4_1:
+                return ne11 <= 5;
             case GGML_TYPE_Q4_K:
             case GGML_TYPE_Q5_K:
             case GGML_TYPE_Q8_0:

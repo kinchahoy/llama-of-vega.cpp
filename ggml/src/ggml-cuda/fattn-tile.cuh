@@ -593,7 +593,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
     } else if constexpr (use_kv_rows) {
         rows = KV_rows;
         const int r0 = KV_rows[k_VKQ_0];
-        if (r0 >= 0 && k_VKQ_0 + nbatch_fa <= k_VKQ_sup && KV_rows[k_VKQ_0 + nbatch_fa - 1] - r0 == nbatch_fa - 1) {
+        if (r0 >= 0 && nbatch_fa <= k_VKQ_sup && KV_rows[k_VKQ_0 + nbatch_fa - 1] - r0 == nbatch_fa - 1) {
             rows    = nullptr;
             k_row_0 = r0;
         }

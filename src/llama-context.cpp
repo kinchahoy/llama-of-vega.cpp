@@ -969,6 +969,11 @@ bool llama_context::sched_shareable() const {
         }
     }
 
+    // DFlash/DSpark drafts replay on a worker thread while the target decodes
+    if (model.arch == LLM_ARCH_DFLASH) {
+        return false;
+    }
+
     // pipeline parallelism keeps several copies of the split inputs in flight
     return !cparams.pipeline_parallel;
 }
